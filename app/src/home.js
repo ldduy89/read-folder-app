@@ -709,6 +709,9 @@ const Home = (props) => {
   const [indexAudio, setIndexAudio] = useState(0);
   const [toast, setToast] = useState("");
   const toastRef = useRef(null);
+  const [audioSrc, setAudioSrc] = useState(null); // Safari: audio tách riêng, phát bằng <audio> đồng bộ với video không tiếng
+  const audioElRef = useRef(null);
+  const [safariError, setSafariError] = useState(""); // thông báo trong khung video khi Safari không phát được file
   const [mediaSrc, setMediaSrc] = useState(null); // null = file gốc; có giá trị = file đã remux (video + audio đã chọn)
   const resumeAtRef = useRef(null); // vị trí cần tua tới sau khi đổi nguồn video
   const resumeReadyRef = useRef(false); // đã khôi phục xong vị trí của file hiện tại (trước đó không lưu vị trí)
@@ -949,11 +952,14 @@ const Home = (props) => {
     audioTokenRef.current = 0;
     resumeAtRef.current = null;
     setMediaSrc(null);
+    setAudioSrc(null);
+    setSafariError("");
   };
 
   // Safari (iPhone/Mac) không phát được file .mkv gốc: dùng bản remux mp4 của audio mặc định
   const isSafariBrowser = typeof navigator !== "undefined" && /safari/i.test(navigator.userAgent) && !/chrome|chromium|crios|android/i.test(navigator.userAgent);
-  const needRemux = isSafariBrowser && /\.mkv$/i.test(pathViewFile || "");
+  const isIPhoneSafari = isSafariBrowser && /iPhone|iPod/i.test(navigator.userAgent);
+  const needRemux = isIPhoneSafari && /\.mkv$/i.test(pathViewFile || "");
 
   const autoRemuxFor = useRef(null);
   useEffect(() => {
@@ -965,9 +971,113 @@ const Home = (props) => {
     changeAudio(d);
   }, [audioList, needRemux, mediaSrc, pathViewFile]);
 
+  // ---------- Safari: video không tiếng + audio tách riêng phát bằng <audio> đồng bộ ----------
+  useEffect(() => {
+    const a = new Audio();
+    a.preload = "auto";
+    audioElRef.current = a;
+    return () => {
+      a.pause();
+      a.removeAttribute("src");
+      audioElRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const a = audioElRef.current;
+    if (!a) return;
+    if (!audioSrc) {
+      a.pause();
+      a.removeAttribute("src");
+      a.load();
+      return;
+    }
+    const onMeta = () => {
+      a.currentTime = playerRef.current ? playerRef.current.getCurrentTime() || 0 : 0;
+    };
+    a.addEventListener("loadedmetadata", onMeta, { once: true });
+    a.src = audioSrc;
+    a.load();
+    return () => a.removeEventListener("loadedmetadata", onMeta);
+  }, [audioSrc]);
+
+  useEffect(() => {
+    const a = audioElRef.current;
+    if (!a || !audioSrc) return;
+    if (state.playing) {
+      a.currentTime = playerRef.current ? playerRef.current.getCurrentTime() || 0 : a.currentTime;
+      a.play().catch(() => {});
+    } else {
+      a.pause();
+    }
+  }, [state.playing, audioSrc]);
+
+  useEffect(() => {
+    const a = audioElRef.current;
+    if (a) a.playbackRate = state.playbackRate;
+  }, [state.playbackRate, audioSrc]);
+
+  useEffect(() => {
+    const a = audioElRef.current;
+    if (a) {
+      a.volume = state.volume;
+      a.muted = state.muted;
+    }
+  }, [state.volume, state.muted, audioSrc]);
+
   const clearPrepTimer = () => {
     clearInterval(prepTimerRef.current);
     prepTimerRef.current = null;
+  };
+
+  // Safari: video mp4 không tiếng (dùng chung cho mọi audio), audio chọn tách riêng ở /audio-file
+  const changeAudioSafari = (index, item, token) => {
+    const startedAt = Date.now();
+    const showWaiting = () => showToast(`Đang chuẩn bị audio: ${item.label}... ${Math.round((Date.now() - startedAt) / 1000)}s`, 0);
+    const fail = (msg, onFail) => {
+      clearPrepTimer();
+      audioTargetRef.current = null;
+      showToast(msg, 3000);
+      if (onFail) onFail();
+    };
+    const pollUntilReady = (url, onReady, onFail) => {
+      const poll = () =>
+        fetch(url)
+          .then((response) => response.json())
+          .then((data) => {
+            if (audioTokenRef.current !== token) return;
+            if (data.ready) onReady();
+            else if (data.waiting) setTimeout(poll, 1500);
+            else fail("Không tách được audio này", onFail);
+          })
+          .catch(() => {
+            if (audioTokenRef.current === token) fail("Không kết nối được server audio", onFail);
+          });
+      poll();
+    };
+
+    showWaiting();
+    prepTimerRef.current = setInterval(() => {
+      if (audioTokenRef.current !== token) return clearPrepTimer();
+      showWaiting();
+    }, 1000);
+
+    if (!mediaSrc) {
+      const videoQuery = encodedPathViewFile() + "?noaudio=1&track=0";
+      pollUntilReady(mediaPrepareURL + videoQuery, () => {
+        if (audioTokenRef.current !== token) return;
+        setSafariError("");
+        setMediaSrc(mediaURL + videoQuery);
+      }, () => setSafariError("Safari không phát được file này"));
+    }
+
+    pollUntilReady(audioPrepareURL + encodedPathViewFile() + `?track=${index}`, () => {
+      if (audioTokenRef.current !== token) return;
+      clearPrepTimer();
+      setAudioSrc(audioFileURL + encodedPathViewFile() + `?track=${index}`);
+      markAudioEnabled(index);
+      showToast(`Audio: ${item.label}`);
+    });
   };
 
   const changeAudio = (index) => {
@@ -977,6 +1087,11 @@ const Home = (props) => {
     audioTargetRef.current = index;
     const token = Date.now();
     audioTokenRef.current = token;
+
+    if (needRemux) {
+      changeAudioSafari(index, item, token);
+      return;
+    }
 
     if (item.isDefault && !needRemux) {
       // Audio gốc: quay về file gốc, giữ nguyên vị trí phát
@@ -2533,6 +2648,15 @@ const Home = (props) => {
                     style={sizeBar}
                   >
                     {!isMouse && <div className="mang"></div>}
+                    {safariError && (
+                      <div
+                        role="alert"
+                        style={{ position: "absolute", inset: 0, zIndex: 20, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 8, padding: 24, textAlign: "center", color: "#fff", background: "rgba(0,0,0,0.75)" }}
+                      >
+                        <div style={{ fontSize: 20, fontWeight: 600 }}>{safariError}</div>
+                        <div style={{ fontSize: 15, opacity: 0.8 }}>Hãy thử mở bằng trình duyệt khác (Chrome, Edge) hoặc dùng file mp4.</div>
+                      </div>
+                    )}
                     {!!subtitles && (
                       <ReactPlayer
                         ref={playerRef}
@@ -2553,11 +2677,19 @@ const Home = (props) => {
                             resumeAtRef.current = null;
                           }
                           resumeReadyRef.current = true;
+                          setSafariError("");
+                        }}
+                        progressInterval={300}
+                        onError={() => {
+                          if (isSafariBrowser && (mediaSrc || !needRemux)) setSafariError("Safari không phát được file này");
                         }}
                         onDuration={(duration) => setStateElm({ duration: duration })}
                         onEnded={() => handleActionFile(nextFile, backRootPath)}
                         onProgress={(stage) => {
                           playedRef.current = stage.played;
+                          // Safari: giữ <audio> khớp với video (sau khi tua hoặc lệch)
+                          const aEl = audioElRef.current;
+                          if (aEl && audioSrc && Math.abs(aEl.currentTime - stage.playedSeconds) > 0.4) aEl.currentTime = stage.playedSeconds;
                           playbackStore.set(stage.played); // chỉ thành phần hiển thị thời gian nhận, Home không render lại
                           // Chỉ lưu khi đã tua xong vị trí cũ, tránh ghi đè bằng số 0
                           if (!resumeReadyRef.current || resumeAtRef.current !== null) return;

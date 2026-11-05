@@ -450,20 +450,20 @@ const probeVideoCodec = (file) =>
     );
   });
 
-const startAudioExtract = async (file, track, out, mux = false, fmt = "mp4") => {
+const startAudioExtract = async (file, track, out, mux = false, fmt = "mp4", noAudio = false) => {
   const job = { error: false };
   audioJobs.set(out, job);
   const tmp = out + ".part";
   try {
     const list = await probeAudio(file);
-    const info = list[track];
+    const info = noAudio ? { codec: "aac", channels: 2 } : list[track];
     if (!info) throw new Error("Khong co audio track " + track);
     fsExtra.ensureDirSync(path.dirname(out));
     // Safari chỉ phát HEVC trong mp4 khi có tag hvc1
     const vcodec = mux ? await probeVideoCodec(file) : "";
     if (mux) console.log("remux video codec:", file, vcodec || "unknown");
     const vtag = vcodec === "hevc" ? ["-tag:v", "hvc1"] : [];
-    const maps = mux ? ["-map", "0:v:0", "-map", `0:a:${track}`, "-c:v", "copy", ...vtag] : ["-map", `0:a:${track}`, "-vn"];
+    const maps = mux ? ["-map", "0:v:0", ...(noAudio ? [] : ["-map", `0:a:${track}`]), "-c:v", "copy", ...vtag] : ["-map", `0:a:${track}`, "-vn"];
     // mux: tạo lại timestamp để tránh file bị cụt (player dừng sớm)
     const fixArgs = mux ? ["-fflags", "+genpts"] : [];
     // AAC: copy nguyên; còn lại: chuyển thẳng sang MP3 (MP3 trong mp4 vẫn được Safari phát)
@@ -480,7 +480,7 @@ const startAudioExtract = async (file, track, out, mux = false, fmt = "mp4") => 
     const useMkv = mux && fmt === "mkv";
     const ffArgs = useMkv
       ? ["-y", "-v", "error", "-i", file, "-map", "0:v", "-map", `0:a:${track}`, "-c", "copy", "-f", "matroska", tmp]
-      : ["-y", "-v", "error", ...fixArgs, "-i", file, ...maps, "-sn", "-dn", ...audioArgs, "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", "-f", "mp4", tmp];
+      : ["-y", "-v", "error", ...fixArgs, "-i", file, ...maps, "-sn", "-dn", ...(noAudio ? ["-an"] : audioArgs), "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", "-f", "mp4", tmp];
     console.log("audio extract:", file, "track", track, info.codec, "->", useMkv ? "copy (mkv)" : audioArgs[1]);
     await runFfmpeg(ffArgs);
     if (mux) {
@@ -572,14 +572,15 @@ app.get("/media-prepare/*", (req, res) => {
   const m = resolveMediaFile(req.params[0]);
   if (!m || isNaN(track) || track < 0 || !fs.existsSync(m.file)) return res.status(400).send({ error: true });
   const fmt = getFmt(req);
-  const out = mediaCachePath(m.fullPath, track, fmt);
+  const noAudio = req.query.noaudio === "1"; // Safari: video không tiếng, audio phát riêng
+  const out = mediaCachePath(m.fullPath, noAudio ? "noa" : track, fmt);
   if (fs.existsSync(out)) return res.send({ ready: true });
   const job = audioJobs.get(out);
   if (job && job.error) {
     audioJobs.delete(out);
     return res.send({ error: true });
   }
-  if (!job) enqueueJob(out, () => startAudioExtract(m.file, track, out, true, fmt));
+  if (!job) enqueueJob(out, () => startAudioExtract(m.file, track, out, true, fmt, noAudio));
   res.send({ waiting: true });
 });
 
@@ -589,7 +590,8 @@ app.get("/media-file/*", (req, res) => {
   const m = resolveMediaFile(req.params[0]);
   if (!m || isNaN(track) || track < 0) return res.sendStatus(400);
   const fmt = getFmt(req);
-  const out = mediaCachePath(m.fullPath, track, fmt);
+  const noAudio = req.query.noaudio === "1"; // Safari: video không tiếng, audio phát riêng
+  const out = mediaCachePath(m.fullPath, noAudio ? "noa" : track, fmt);
   if (!fs.existsSync(out)) return res.sendStatus(404);
   res.type(fmt === "mkv" ? "video/x-matroska" : "video/mp4");
   res.sendFile(out, { dotfiles: "allow" }, (e) => {
@@ -861,7 +863,7 @@ const cleanSubs = async (fileNames, fullPath) => {
 };
 
 // Xoá cache audio/video đã remux của file không còn tồn tại, hoặc file gốc đã bị thay đổi sau khi tạo cache
-const CACHE_FILE = /^(.+)\.(v\d+\.(?:mp4|mkv)|a\d+\.m4a)(\.part)?$/;
+const CACHE_FILE = /^(.+)\.(v(?:\d+|noa)\.(?:mp4|mkv)|a\d+\.m4a)(\.part)?$/;
 const cleanMediaCache = (folderNames, fullPath, dir) => {
   try {
     const cacheDir = path.join(audioDir, ...fullPath);
