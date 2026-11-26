@@ -2,8 +2,9 @@
 // Dùng: require("./translate")(app) trong server.js
 //   GET  /translate?text=&target=vi      -> { ok, text, from, to, via, dict }
 //   GET  /tts?text=&lang=en              -> audio/mpeg
-//   GET  /translate-config               -> { hasGeminiKey, geminiModel, syncUrl, hasSyncSecret }   (không bao giờ trả key / mã bí mật)
-//   POST /translate-config               { geminiKey, geminiModel, syncUrl, syncSecret }  (trường nào không gửi thì giữ nguyên, gửi "" thì xoá)
+//   GET  /translate-config               -> { hasGeminiKey, geminiKeys:[{id,hint,active,cooling}], geminiModel, syncUrl, hasSyncSecret }   (không bao giờ trả key đầy đủ / mã bí mật)
+//   POST /translate-config               { addGeminiKeys, removeGeminiKey, clearGeminiKeys, geminiModel, syncUrl, syncSecret }  (trường nào không gửi thì giữ nguyên; geminiKey: "" = xoá hết key)
+//   Nhiều key Gemini: gọi lần lượt từng key, key lỗi (hết hạn mức / sai key) được cho nghỉ, key chạy được ghi nhớ trong gemini-key-state.json để lần sau thử trước.
 //   POST /gemini-test  { key, model }    POST /sync-test { url, secret }
 //   POST /words-sync { ops }             POST /words-sync-flush        GET /words-pull
 // Cấu hình lưu ở translate-config.json, hàng đợi đồng bộ ở translate-queue.json (cùng thư mục với file này).
@@ -65,14 +66,131 @@ const readJson = (file, fallback) => {
   }
 };
 const writeJson = (file, data) => fs.writeFileSync(file, JSON.stringify(data, null, 2));
+// ---------- Nhiều key Gemini ----------
+// Danh sách key lưu trong translate-config.json (geminiKeys). Key cũ dạng geminiKey vẫn đọc được.
+// Trạng thái chạy (key nào đang dùng được, key nào đang nghỉ) lưu ở gemini-key-state.json, chỉ chứa mã băm ngắn của key, không chứa key.
+const nodeCrypto = require("crypto");
+const KEY_STATE_FILE = path.join(__dirname, "gemini-key-state.json");
+const MAX_KEYS = 20;
+const keyId = (k) => nodeCrypto.createHash("sha1").update(k).digest("hex").slice(0, 8);
+// Nhận chuỗi (tách theo khoảng trắng / dấu phẩy / xuống dòng) hoặc mảng; trả về key hợp lệ không trùng và số mục sai định dạng
+const parseKeyList = (raw) => {
+  const parts = (Array.isArray(raw) ? raw : String(raw || "").split(/[\s,;]+/)).map((x) => String(x || "").trim()).filter(Boolean);
+  const keys = [];
+  let bad = 0;
+  for (const part of parts) {
+    if (!/^[A-Za-z0-9._-]{20,200}$/.test(part)) bad++; // key cũ dạng AIza…, key mới dạng AQ.… (có dấu chấm)
+    else if (!keys.includes(part)) keys.push(part);
+  }
+  return { keys, bad };
+};
+const storedKeys = (c) => parseKeyList([...(Array.isArray(c.geminiKeys) ? c.geminiKeys : []), c.geminiKey].filter(Boolean)).keys.slice(0, MAX_KEYS);
+
 const getConfig = () => {
   const c = readJson(CONFIG_FILE, {});
+  const geminiKeys = storedKeys(c);
   return {
-    geminiKey: String(c.geminiKey || "").trim(),
+    geminiKeys,
+    geminiKey: geminiKeys[0] || "",
     geminiModel: String(c.geminiModel || "").trim() || DEFAULT_GEMINI_MODEL,
     syncUrl: String(c.syncUrl || "").trim(),
     syncSecret: String(c.syncSecret || "").trim()
   };
+};
+
+let keyState = (() => {
+  const st = readJson(KEY_STATE_FILE, {});
+  return { active: st.active && typeof st.active === "object" ? st.active : {}, cool: st.cool && typeof st.cool === "object" ? st.cool : {} };
+})();
+const saveKeyState = () => {
+  const now = Date.now();
+  for (const k of Object.keys(keyState.cool)) if (!(keyState.cool[k] > now)) delete keyState.cool[k];
+  try {
+    writeJson(KEY_STATE_FILE, keyState);
+  } catch (e) {}
+};
+// Bỏ dấu vết của các key không còn trong danh sách
+const pruneKeyState = (keys) => {
+  const ids = new Set(keys.map(keyId));
+  for (const sc of Object.keys(keyState.active)) if (!ids.has(keyState.active[sc])) delete keyState.active[sc];
+  for (const k of Object.keys(keyState.cool)) if (!ids.has(k.split("|").pop())) delete keyState.cool[k];
+  saveKeyState();
+};
+const coolKey = (scope, id) => scope + "|" + id;
+// scope: "translate" hoặc "tts:<model>" (hạn mức tính riêng theo model nên nghỉ cũng tính riêng)
+const orderKeys = (scope, keys) => {
+  const ids = keys.map(keyId);
+  const start = Math.max(0, ids.indexOf(keyState.active[scope])); // bắt đầu từ key chạy được lần trước
+  const now = Date.now();
+  const out = [];
+  for (let n = 0; n < keys.length; n++) {
+    const i = (start + n) % keys.length;
+    if (!(keyState.cool[coolKey(scope, ids[i])] > now)) out.push(keys[i]);
+  }
+  return out;
+};
+const nextWakeMs = (scope, keys) => {
+  const now = Date.now();
+  const waits = keys.map((k) => (keyState.cool[coolKey(scope, keyId(k))] || 0) - now).filter((w) => w > 0);
+  return waits.length ? Math.min(...waits) : 0;
+};
+const fmtWait = (ms) => (ms < 90e3 ? Math.ceil(ms / 1000) + " giây" : ms < 90 * 60e3 ? Math.ceil(ms / 60e3) + " phút" : Math.ceil(ms / 3600e3) + " giờ");
+const isKeyFailure = (r) => r.status === 429 || r.status === 401 || r.status === 403 || (r.status === 400 && /api[_ ]?key/i.test(String(r.error || "")));
+// Thời gian cho key nghỉ: 429 theo "retry in Ns" Gemini báo (hết hạn mức ngày thì ít nhất 3 giờ), key sai / bị khoá thì 10 phút
+const cooldownFor = (r) => {
+  if (r.status !== 429) return 10 * 60e3;
+  const msg = String(r.error || "");
+  const m = /retry in ([\d.]+)\s*s/i.exec(msg);
+  let ms = m ? Math.ceil(Number(m[1]) * 1000) + 1000 : 60e3;
+  if (/per ?day/i.test(msg)) ms = Math.max(ms, 3 * 3600e3);
+  return Math.min(6 * 3600e3, Math.max(5000, ms));
+};
+// Gọi call(key) lần lượt qua các key. call trả { ok, status, error, ... }.
+// Key ok -> ghi nhớ làm key hiện tại và trả kết quả. Key hết hạn mức / sai -> cho nghỉ rồi thử key kế. Lỗi không do key (400 khác, 404, nội dung bị chặn) -> dừng, không đổi key.
+const withKeys = async (scope, keys, call) => {
+  const order = orderKeys(scope, keys);
+  if (!keys.length) return { ok: false, status: 0, error: "Chưa có Gemini API key (vào Cài đặt dịch để nhập)." };
+  if (!order.length) {
+    return { ok: false, status: 429, allCooling: true, error: `Tất cả ${keys.length} key Gemini đang tạm nghỉ (hết hạn mức hoặc lỗi), thử lại sau khoảng ${fmtWait(nextWakeMs(scope, keys))}.` };
+  }
+  let last = null;
+  for (const key of order) {
+    const id = keyId(key);
+    let r;
+    try {
+      r = await call(key);
+    } catch (e) {
+      r = { ok: false, status: 0, error: (e && e.message) || "Lỗi không rõ" };
+    }
+    if (r && r.ok) {
+      if (keyState.active[scope] !== id || keyState.cool[coolKey(scope, id)]) {
+        keyState.active[scope] = id;
+        delete keyState.cool[coolKey(scope, id)];
+        saveKeyState();
+      }
+      return r;
+    }
+    last = r || { ok: false, status: 0, error: "Lỗi không rõ" };
+    if (isKeyFailure(last)) {
+      keyState.cool[coolKey(scope, id)] = Date.now() + cooldownFor(last);
+      saveKeyState();
+      console.warn(`[gemini] key …${key.slice(-4)} lỗi ${last.status} (${scope}), nghỉ ${fmtWait(cooldownFor(last))}, thử key kế`);
+      continue;
+    }
+    if (last.status === 0 || last.status >= 500) continue; // lỗi mạng / máy chủ: thử key kế nhưng không phạt key
+    break;
+  }
+  return last;
+};
+const keyStatuses = (keys) => {
+  const now = Date.now();
+  return keys.map((k) => {
+    const id = keyId(k);
+    const cooling = Object.keys(keyState.cool)
+      .filter((ck) => ck.split("|").pop() === id && keyState.cool[ck] > now)
+      .map((ck) => ({ scope: ck.slice(0, ck.length - id.length - 1), sec: Math.ceil((keyState.cool[ck] - now) / 1000) }));
+    return { id, hint: k.slice(-4), active: Object.values(keyState.active).includes(id), cooling };
+  });
 };
 
 // ---------- Google Translate (kênh gtx) ----------
@@ -216,7 +334,6 @@ const webTranslate = async (text, target, source) => {
 };
 
 // ---------- Gemini ----------
-let geminiUntil = 0;
 const langName = (code) => {
   try {
     return new Intl.DisplayNames(["en"], { type: "language" }).of(code) || code;
@@ -269,13 +386,9 @@ const geminiCall = async (text, target, cfg) => {
 };
 
 const geminiTranslate = async (text, target, cfg) => {
-  if (Date.now() < geminiUntil) return null;
   try {
-    const r = await geminiCall(text, target, cfg);
-    if (r.ok) return r;
-    if (r.status === 429) geminiUntil = Date.now() + 60 * 1000;
-    else if ([400, 401, 403, 404].includes(r.status)) geminiUntil = Date.now() + 10 * 60 * 1000;
-    return null;
+    const r = await withKeys("translate", cfg.keys, (key) => geminiCall(text, target, { key, model: cfg.model }));
+    return r && r.ok ? r : null;
   } catch (e) {
     return null;
   }
@@ -318,7 +431,7 @@ const doTranslate = async (text, target, key, gemCfg) => {
 
 const translate = (text, target) => {
   const cfg = getConfig();
-  const gemCfg = !isSingleWord(text) && cfg.geminiKey ? { key: cfg.geminiKey, model: cfg.geminiModel } : null;
+  const gemCfg = !isSingleWord(text) && cfg.geminiKeys.length ? { keys: cfg.geminiKeys, model: cfg.geminiModel } : null;
   const key = "v1|" + (gemCfg ? "g" : "n") + "|" + target + "|" + text;
   if (cache.has(key)) return Promise.resolve(cache.get(key));
   if (inflight.has(key)) return inflight.get(key);
@@ -476,30 +589,67 @@ module.exports = (app) => {
 
   app.get("/translate-config", (req, res) => {
     const c = getConfig();
-    res.json({ hasGeminiKey: !!c.geminiKey, geminiModel: c.geminiModel, syncUrl: c.syncUrl, hasSyncSecret: !!c.syncSecret });
+    res.json({ hasGeminiKey: c.geminiKeys.length > 0, geminiKeys: keyStatuses(c.geminiKeys), geminiModel: c.geminiModel, syncUrl: c.syncUrl, hasSyncSecret: !!c.syncSecret });
   });
 
   app.post("/translate-config", guard, json, (req, res) => {
     const b = req.body || {};
     const cur = readJson(CONFIG_FILE, {});
-    for (const k of ["geminiKey", "geminiModel", "syncUrl", "syncSecret"]) {
+    for (const k of ["geminiModel", "syncUrl", "syncSecret"]) {
       if (typeof b[k] === "string") cur[k] = b[k].trim().slice(0, 500);
     }
     if (cur.syncUrl && !/^https:\/\//i.test(cur.syncUrl)) return res.json({ ok: false, error: "URL đồng bộ phải bắt đầu bằng https://" });
+
+    let keys = storedKeys(cur);
+    let added = 0;
+    let skipped = 0;
+    if (b.clearGeminiKeys === true || b.geminiKey === "") keys = []; // geminiKey: "" là cách xoá cũ
+    if (typeof b.removeGeminiKey === "string") keys = keys.filter((k) => keyId(k) !== b.removeGeminiKey);
+    const incoming = b.addGeminiKeys != null ? b.addGeminiKeys : typeof b.geminiKey === "string" && b.geminiKey ? b.geminiKey : null;
+    if (incoming != null) {
+      const { keys: fresh, bad } = parseKeyList(incoming);
+      if (bad) return res.json({ ok: false, error: `Có ${bad} mục không giống API key (key Gemini bắt đầu bằng AIza hoặc AQ., không chứa khoảng trắng). Chưa lưu gì.` });
+      for (const k of fresh) {
+        if (keys.includes(k)) skipped++;
+        else if (keys.length >= MAX_KEYS) return res.json({ ok: false, error: `Tối đa ${MAX_KEYS} key.` });
+        else {
+          keys.push(k);
+          added++;
+        }
+      }
+    }
+    cur.geminiKeys = keys;
+    delete cur.geminiKey; // đã gộp vào geminiKeys
     writeJson(CONFIG_FILE, cur);
-    geminiUntil = 0;
-    res.json({ ok: true });
+    pruneKeyState(keys);
+    if (added) {
+      // key mới / cấu hình mới: bỏ trạng thái nghỉ để thử lại ngay
+      keyState.cool = {};
+      saveKeyState();
+    }
+    res.json({ ok: true, added, skipped, total: keys.length });
   });
 
+  // Thử key: có nhập key (một hoặc nhiều) thì thử các key đó (chưa lưu); không nhập thì thử lần lượt tất cả key đã lưu
   app.post("/gemini-test", guard, json, safe(async (req) => {
     const c = getConfig();
     const b = req.body || {};
-    const cfg = { key: String(b.key || "").trim() || c.geminiKey, model: String(b.model || "").trim() || c.geminiModel };
-    if (!cfg.key) return { ok: false, error: "Hãy nhập API key." };
-    const r = await geminiCall("they're all over him", "vi", cfg);
-    if (!r.ok) return { ok: false, error: r.error };
-    geminiUntil = 0;
-    return { ok: true, sample: r.text };
+    const model = String(b.model || "").trim() || c.geminiModel;
+    const typed = parseKeyList(b.key);
+    if (typed.bad) return { ok: false, error: "Có mục không giống API key." };
+    const keys = typed.keys.length ? typed.keys : c.geminiKeys;
+    if (!keys.length) return { ok: false, error: "Hãy nhập API key." };
+    const results = [];
+    for (const key of keys) {
+      const r = await geminiCall("they're all over him", "vi", { key, model });
+      results.push({ id: keyId(key), hint: key.slice(-4), ok: !!r.ok, sample: r.ok ? r.text : undefined, error: r.ok ? undefined : r.error });
+      if (r.ok && !typed.keys.length && keyState.cool[coolKey("translate", keyId(key))]) {
+        delete keyState.cool[coolKey("translate", keyId(key))];
+        saveKeyState();
+      }
+    }
+    const okOne = results.find((x) => x.ok);
+    return { ok: !!okOne, sample: okOne ? okOne.sample : undefined, error: okOne ? undefined : results[0].error, results };
   }));
 
   app.post("/sync-test", guard, json, safe(async (req) => {
@@ -543,6 +693,7 @@ module.exports = (app) => {
     id: noteSheetId(n.id),
     title: escCell(n.title),
     content: escCell(n.content),
+    compare: escCell(n.compare || ""),
     updatedAt: n.updatedAt || Date.now(),
     createdAt: n.createdAt || n.updatedAt || Date.now()
   });
@@ -552,7 +703,7 @@ module.exports = (app) => {
     const title = unescCell(r.title).trim();
     let updatedAt = typeof r.updatedAt === "number" ? r.updatedAt : Date.parse(r.updatedAt) || 0;
     const createdAt = typeof r.createdAt === "number" ? r.createdAt : Date.parse(r.createdAt) || updatedAt;
-    return { id, title: title || "(không tiêu đề)", content: unescCell(r.content), updatedAt, createdAt };
+    return { id, title: title || "(không tiêu đề)", content: unescCell(r.content), compare: unescCell(r.compare), updatedAt, createdAt };
   };
   const noteCfg = () => {
     const cfg = syncCfg();
@@ -593,6 +744,41 @@ module.exports = (app) => {
     "gemini-3.8-flash-tts",
   ];
   const GEMINI_TTS_VOICE = "Kore";
+  // Gemini TTS hiểu chỉ dẫn dạng "Say <cách đọc>: <nội dung>"; chỉnh câu ở đây để đổi tốc độ / cách đọc từng trình độ
+  const LEVEL_PROMPTS = {
+    A1: "Say very slowly and clearly, like a teacher speaking to a beginner, with a short pause between sentences: ",
+    A2: "Say slowly and clearly, with a short pause between sentences: ",
+    B1: "Say at a slightly slow, clear pace: ",
+    B2: "Say at a natural, moderate pace: ",
+    C1: "Say at a natural conversational pace: ",
+    C2: "Say at a fast, fluent native-speaker pace: "
+  };
+  const safeLevel = (v) => (LEVEL_PROMPTS[String(v || "").toUpperCase()] ? String(v).toUpperCase() : "B2");
+  // Hội thoại 2 người: nhãn đầu dòng ("Tên:" hoặc "A:") -> người nói đầu = Kore, người nói thứ hai = Puck. Không phải hội thoại thì chỉ dùng Kore.
+  const SPEAKER_VOICES = [GEMINI_TTS_VOICE, "Puck"];
+  const escRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const safeSpeakers = (raw) => {
+    if (!Array.isArray(raw) || raw.length !== 2) return null;
+    const out = raw.map((x) => String(x || "").trim());
+    if (!out.every((x) => /^[A-Za-z][A-Za-z0-9_.' -]{0,29}$/.test(x)) || out[0] === out[1]) return null;
+    return out;
+  };
+  // Lập kế hoạch đọc cho một đoạn: giọng nào, có đọc 2 người không, và văn bản đã bỏ nhãn (dùng cho giọng đơn / Google)
+  const ttsPlan = (text, speakersRaw) => {
+    const sp = safeSpeakers(speakersRaw);
+    if (!sp) return { text, plain: text, multi: null, voice: SPEAKER_VOICES[0], tag: "s" };
+    const labelRe = (n) => new RegExp("^[ \\t]*" + escRe(n) + ":[ \\t]*", "gm");
+    const present = sp.filter((n) => new RegExp("^[ \\t]*" + escRe(n) + ":\\s", "m").test(text));
+    let plain = text;
+    for (const n of sp) plain = plain.replace(labelRe(n), "");
+    plain = plain.trim() || text;
+    if (present.length === 2) {
+      const h = crypto.createHash("sha1").update(sp.join("|")).digest("hex").slice(0, 4);
+      return { text, plain, multi: sp, voice: SPEAKER_VOICES[0], tag: "m" + h };
+    }
+    const idx = present.length === 1 ? sp.indexOf(present[0]) : 0;
+    return { text, plain, multi: null, voice: SPEAKER_VOICES[idx], tag: idx ? "p" : "k" };
+  };
   const TTS_DIR = path.join(__dirname, "tts-cache");
   const crypto = require("crypto");
 
@@ -659,18 +845,20 @@ module.exports = (app) => {
   };
 
   // Gọi Gemini, trả về WAV; lỗi thì throw Error có thông báo tiếng Việt
-  const geminiWav = async (text, model) => {
-    const cfg = getConfig();
-    if (!cfg.geminiKey) throw new Error("Chưa có Gemini API key (vào Cài đặt dịch để nhập).");
+  const geminiWav = async (plan, model, level, key) => {
     const r = await httpFetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": cfg.geminiKey },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
       timeout: 60000,
       body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text }] }],
+        contents: [{ role: "user", parts: [{ text: plan.multi
+          ? LEVEL_PROMPTS[safeLevel(level)].replace(/:\s*$/, "") + `. Read this conversation between ${plan.multi[0]} and ${plan.multi[1]}:\n` + plan.text
+          : LEVEL_PROMPTS[safeLevel(level)] + plan.plain }] }],
         generationConfig: {
           responseModalities: ["AUDIO"],
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_TTS_VOICE } } }
+          speechConfig: plan.multi
+            ? { multiSpeakerVoiceConfig: { speakerVoiceConfigs: plan.multi.map((n, k) => ({ speaker: n, voiceConfig: { prebuiltVoiceConfig: { voiceName: SPEAKER_VOICES[k] } } })) } }
+            : { voiceConfig: { prebuiltVoiceConfig: { voiceName: plan.voice } } }
         }
       })
     });
@@ -683,9 +871,9 @@ module.exports = (app) => {
       if (r.status === 429) {
         // Gói miễn phí của model TTS giới hạn số yêu cầu mỗi ngày
         const wait = (/retry in (.+?)\./.exec(msg) || [])[1] || "vài giờ";
-        throw new Error(`Gemini TTS đã hết hạn mức (gói miễn phí chỉ có 10 yêu cầu/ngày cho model này). Thử lại sau ${wait}, hoặc bật billing trong Google AI Studio.`);
+        throw Object.assign(new Error(`Gemini TTS đã hết hạn mức (gói miễn phí chỉ có 10 yêu cầu/ngày cho model này). Thử lại sau ${wait}, hoặc bật billing trong Google AI Studio.`), { status: r.status, raw: `HTTP 429: ${msg}` });
       }
-      throw new Error(`Gemini TTS lỗi HTTP ${r.status}: ${msg}`);
+      throw Object.assign(new Error(`Gemini TTS lỗi HTTP ${r.status}: ${msg}`), { status: r.status, raw: `HTTP ${r.status}: ${msg}` });
     }
     const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
     const inline = Array.isArray(parts) && parts.find((p) => p.inlineData && p.inlineData.data);
@@ -694,11 +882,25 @@ module.exports = (app) => {
     return wavFromPcm(Buffer.from(inline.inlineData.data, "base64"), rate);
   };
 
+  // Thử lần lượt các key cho một model; lỗi thì ném Error có thông báo tiếng Việt
+  const geminiWavKeys = async (plan, model, level) => {
+    const cfg = getConfig();
+    const r = await withKeys("tts:" + model, cfg.geminiKeys, async (key) => {
+      try {
+        return { ok: true, buf: await geminiWav(plan, model, level, key) };
+      } catch (e) {
+        return { ok: false, status: e.status || 0, error: e.raw || e.message, shown: e.message };
+      }
+    });
+    if (r.ok) return r.buf;
+    throw new Error(r.shown || r.error);
+  };
+
   // Chỉ cho phép id chữ-số để tên file an toàn
   const safeNoteId = (id) => String(id || "").replace(/[^A-Za-z0-9]/g, "");
-  const ttsBase = (id, index, text) => {
+  const ttsBase = (id, index, text, level, tag) => {
     const hash = crypto.createHash("sha1").update(text).digest("hex").slice(0, 10);
-    return path.join(TTS_DIR, `${id}-${index}-${hash}-v3`);
+    return path.join(TTS_DIR, `${id}-${index}-${hash}-${safeLevel(level)}-${tag}-v3`);
   };
 
   const chunkTextSrv = (text, max = 180) => {
@@ -824,18 +1026,18 @@ module.exports = (app) => {
   };
 
   // Gemini (lần lượt các model) -> Google Translate nếu tất cả đều lỗi
-  const synthesize = async (text, lang) => {
+  const synthesize = async (plan, lang, level) => {
     let lastErr = null;
     for (const model of GEMINI_TTS_MODELS) {
       try {
-        return { buf: await geminiWav(text, model), ext: "wav" };
+        return { buf: await geminiWavKeys(plan, model, level), ext: "wav" };
       } catch (e) {
         lastErr = e;
         console.warn(`[tts] ${model}: ${e.message}`);
       }
     }
     try {
-      return { buf: await googleMp3(text, lang), ext: "mp3" };
+      return { buf: await googleMp3(plan.plain, lang), ext: "mp3" };
     } catch (e) {
       throw new Error(`Gemini không đọc được (${lastErr ? lastErr.message : "?"}); Google Translate cũng lỗi: ${e.message}`);
     }
@@ -848,14 +1050,16 @@ module.exports = (app) => {
       const index = Math.max(0, Math.floor(Number(req.body && req.body.index)) || 0);
       const text = String((req.body && req.body.text) || "").trim().slice(0, 4000);
       const lang = String((req.body && req.body.lang) || "en").replace(/[^a-zA-Z-]/g, "") || "en";
+      const level = safeLevel(req.body && req.body.level);
       if (!id || !text) return fail("Không có nội dung để đọc.");
       if (!fs.existsSync(TTS_DIR)) fs.mkdirSync(TTS_DIR, { recursive: true });
-      const base = ttsBase(id, index, text);
+      const plan = ttsPlan(text, req.body && req.body.speakers);
+      const base = ttsBase(id, index, text, level, plan.tag);
       for (const ext of ["wav", "mp3"]) {
         const file = `${base}.${ext}`;
         if (fs.existsSync(file)) return res.set("Content-Type", ext === "wav" ? "audio/wav" : "audio/mpeg").send(fs.readFileSync(file));
       }
-      const out = await synthesize(text, lang);
+      const out = await synthesize(plan, lang, level);
       fs.writeFileSync(`${base}.${out.ext}`, out.buf);
       res.set("Content-Type", out.ext === "wav" ? "audio/wav" : "audio/mpeg").send(out.buf);
     } catch (e) {

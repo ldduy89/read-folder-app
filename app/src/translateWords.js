@@ -1,6 +1,7 @@
 // translateWords.js — trang "Từ đã lưu" + cài đặt dịch, mở ở /translate-words (chuyển từ words.html / options.html của extension)
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { apiBaseOf, apiGet, copyText, createSpeaker, getTarget, getWords, googleDirect, isSingleWordText, setWords, syncNotesNow, syncNow, syncOps, syncSummary, wordId } from "./translateLib";
+import Select from "./components/Select";
 
 export const CSS = `
 .tw{--bg:#282c34;--fg:#e6e6e6;--muted:#9aa0a6;--line:#3e4451;--hover:#333a45;--head:#2e333d;--accent:#61afef;min-height:100vh;background:var(--bg);color:var(--fg);font:13px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;text-align:left;box-sizing:border-box}
@@ -249,11 +250,16 @@ const Words = () => {
         <div className="sticky">
           <div className="top">
             <input className="q" type="search" placeholder="Tìm từ, nghĩa…" autoComplete="off" value={q} onChange={(e) => setQ(e.target.value)} />
-            <select title="Sắp xếp" value={sort} onChange={(e) => setSort(e.target.value)}>
-              <option value="new">Mới nhất</option>
-              <option value="old">Cũ nhất</option>
-              <option value="az">A → Z</option>
-            </select>
+            <Select
+              title="Sắp xếp"
+              value={sort}
+              onChange={setSort}
+              options={[
+                { value: "new", label: "Mới nhất" },
+                { value: "old", label: "Cũ nhất" },
+                { value: "az", label: "A → Z" },
+              ]}
+            />
             <button type="button" className="btn" onClick={doSync} disabled={sync.busy}>
               Đồng bộ
             </button>

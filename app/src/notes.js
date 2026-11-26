@@ -2,6 +2,7 @@
 // Hai chế độ xem: "split" (danh sách bên trái, nội dung bên phải) và "stack" (tất cả ghi chú liền nhau: tiêu đề rồi nội dung).
 // Lưu trên trình duyệt trước; có cấu hình đồng bộ thì đẩy lên tab "Notes" của Google Sheet.
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import Select from "./components/Select";
 import { Link } from "react-router-dom";
 import { apiBaseOf, apiPost, chunkText, getWords, syncNotesNow, syncNow, syncSummary, WORDS_EVENT, WORDS_KEY } from "./translateLib";
 import { buildSavedMatcher, highlightSaved, hoverSavedHandlers, swipeSelectHandlers, wordSelectHandlers } from "./assLayer";
@@ -9,6 +10,34 @@ import TranslatePopup from "./translatePopup";
 
 const NOTES_KEY = "cctNotes";
 const VIEW_KEY = "cctNotesView"; // "split" | "stack"
+const LOOP_GAP = 500; // ms nghỉ giữa các lần lặp một câu
+const playSafe = (au) => {
+  const pr = au.play();
+  if (pr && pr.catch) pr.catch(() => {});
+};
+const LEVEL_KEY = "cctNotesLevel"; // trình độ nghe: A1..C2 (quyết định tốc độ đọc)
+// Trình độ nghe: gửi lên server để nhắc Gemini đọc với tốc độ / cách đọc phù hợp (xem LEVEL_PROMPTS trong api/translate.js)
+const LEVELS = [
+  { id: "A1", label: "rất chậm" },
+  { id: "A2", label: "chậm" },
+  { id: "B1", label: "hơi chậm" },
+  { id: "B2", label: "vừa" },
+  { id: "C1", label: "tự nhiên" },
+  { id: "C2", label: "nhanh" },
+];
+const loadLevel = () => {
+  try {
+    const v = localStorage.getItem(LEVEL_KEY);
+    return LEVELS.some((l) => l.id === v) ? v : "B2";
+  } catch (e) {
+    return "B2";
+  }
+};
+const saveLevel = (v) => {
+  try {
+    localStorage.setItem(LEVEL_KEY, v);
+  } catch (e) {}
+};
 
 const loadNotes = () => {
   try {
@@ -35,6 +64,123 @@ const saveView = (v) => {
     localStorage.setItem(VIEW_KEY, v);
   } catch (e) {}
 };
+// ---- Hội thoại 2 người ----
+// Dòng dạng "Tên: lời thoại" hoặc "A: lời thoại". Đúng 2 nhãn khác nhau thì đọc 2 giọng (người đầu = Kore, người sau = Puck); ngược lại đọc 1 giọng Kore.
+const LABEL_RE = /^\s*([A-Za-z][A-Za-z0-9_.'-]*(?: [A-Za-z0-9_.'-]+)?):\s+\S/;
+const labelOf = (line) => {
+  const m = LABEL_RE.exec(line || "");
+  return m ? m[1] : null;
+};
+const detectSpeakers = (content) => {
+  const seen = [];
+  for (const line of String(content || "").split("\n")) {
+    const l = labelOf(line);
+    if (l && !seen.includes(l)) seen.push(l);
+    if (seen.length > 2) return null;
+  }
+  return seen.length === 2 ? seen : null;
+};
+// Gộp các dòng nguyên vẹn thành đoạn <= max ký tự (giữ xuống dòng để nhãn người nói còn ở đầu dòng)
+const dialogueChunks = (content, max) => {
+  const out = [];
+  let cur = "";
+  for (const line of String(content || "").split("\n")) {
+    if (!line.trim()) continue;
+    if (cur && (cur + "\n" + line).length > max) {
+      out.push(cur);
+      cur = "";
+    }
+    cur = cur ? cur + "\n" + line : line;
+  }
+  if (cur) out.push(cur);
+  return out;
+};
+// ---- Tua theo câu ----
+// Audio đọc cả ghi chú là một file liền; thời điểm bắt đầu từng câu được ước lượng theo độ dài chữ,
+// rồi "bắt" vào các quãng lặng (chỗ nghỉ giữa câu) tìm thấy trong audio nên khá sát nhưng không tuyệt đối.
+// Danh sách câu của ghi chú, cùng thứ tự và cách tách với khi hiển thị (line = dòng, part = câu trong dòng)
+const flatSentences = (content, speakers) => {
+  const out = [];
+  String(content || "")
+    .split("\n")
+    .forEach((line, i) => {
+      splitSentences(line).forEach((part, k) => {
+        let spoken = part.trim();
+        const l = speakers ? labelOf(spoken) : null;
+        if (l && speakers.includes(l)) spoken = spoken.slice(spoken.indexOf(":") + 1).trim(); // nhãn người nói không được đọc
+        out.push({ line: i, part: k, w: spoken.length + 12 }); // +12: thời gian nghỉ cuối câu tính theo ký tự
+      });
+    });
+  return out;
+};
+// Khoảng chỉ số câu (trong flatSentences) của từng dòng: Map<line, {from, to}>
+const lineRanges = (content, speakers) => {
+  const map = new Map();
+  flatSentences(content, speakers).forEach((x, n) => {
+    const r = map.get(x.line);
+    if (r) r.to = n;
+    else map.set(x.line, { from: n, to: n });
+  });
+  return map;
+};
+// Tìm các quãng lặng >= 0.18s trong một kênh PCM float; offset = thời điểm bắt đầu của đoạn trong audio ghép
+const findPauses = (data, rate, offset) => {
+  const w = Math.max(1, Math.floor(rate * 0.02));
+  const nw = Math.floor(data.length / w);
+  const out = [];
+  let run = -1;
+  for (let j = 0; j < nw; j++) {
+    let e = 0;
+    for (let k = j * w; k < j * w + w; k++) e += data[k] * data[k];
+    if (Math.sqrt(e / w) < 0.01) {
+      if (run < 0) run = j;
+    } else if (run >= 0) {
+      const dur = (j - run) * 0.02;
+      if (dur >= 0.18) out.push({ a: offset + run * 0.02, b: offset + j * 0.02, dur });
+      run = -1;
+    }
+  }
+  return out;
+};
+// Thời điểm bắt đầu và kết thúc từng câu (giây). sents: [{w}], pauses: [{a,b,dur}], D: tổng thời lượng
+const computeMarks = (sents, pauses, D) => {
+  const n = sents.length;
+  const W = sents.reduce((a, x) => a + x.w, 0);
+  if (!n || !(D > 0) || !(W > 0)) return null;
+  const marks = [0];
+  const ends = [];
+  let cum = 0;
+  for (let i = 1; i < n; i++) {
+    cum += sents[i - 1].w;
+    const est = (D * cum) / W;
+    const prev = marks[i - 1];
+    let best = null;
+    let bestScore = -Infinity;
+    for (const p of pauses) {
+      const d = Math.abs(p.b - est);
+      if (d > 1.5 || p.b <= prev + 0.4) continue;
+      const score = Math.min(p.dur, 0.8) - 0.25 * d; // ưu tiên quãng nghỉ dài và gần chỗ ước lượng
+      if (score > bestScore) {
+        bestScore = score;
+        best = p;
+      }
+    }
+    const start = Math.min(best ? best.b : Math.max(est, prev + 0.4), Math.max(D - 0.1, prev + 0.01));
+    marks.push(start);
+    // câu trước kết thúc ở đầu quãng lặng (bỏ phần nghỉ), nếu không có quãng lặng thì lùi một chút
+    const end = best ? best.a : start - 0.12;
+    ends.push(end > prev + 0.2 ? end : start);
+  }
+  ends.push(D);
+  return { marks, ends };
+};
+// Chỉ số câu đang đọc tại thời điểm t
+const sentenceAt = (marks, t) => {
+  let i = 0;
+  while (i + 1 < marks.length && marks[i + 1] <= t + 0.05) i++;
+  return i;
+};
+
 const sortNotes = (list) => [...list].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 // Tách dòng thành các câu, mỗi câu kết thúc bằng . ! ? … (giữ khoảng trắng đầu câu)
@@ -99,6 +245,13 @@ const CSS = `
 .nt .empty{color:var(--muted);padding:24px}
 .nt .player{position:fixed;left:0;right:0;bottom:0;display:flex;align-items:center;gap:10px;padding:10px 16px;background:var(--bg);border-top:1px solid var(--line);z-index:40}
 .nt .player input[type=range]{flex:1;min-width:80px}
+.nt .snd.on{color:var(--accent)}
+.nt .cmp{color:#87ceeb;white-space:pre-wrap;margin:2px 0 8px;font-size:15px;line-height:1.5}
+.nt .snd.snd-line{color:#e5c07b}
+.nt .snd.snd-line:hover{color:#e5c07b;background:rgba(229,192,123,.12)}
+.nt .snd.snd-line.on{color:#e5c07b;background:rgba(229,192,123,.18)}
+.nt .cur{background:rgba(97,175,239,.22);border-radius:3px}
+.nt .lvl{padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit;font:inherit}
 .nt.has-player{padding-bottom:64px}
 .nt .status{color:var(--muted);font-size:12px}
 .nt .status.err{color:#d93025}
@@ -163,10 +316,63 @@ const Notes = () => {
   // Các đoạn WAV (cache trên server) được ghép thành một file, phát bằng một trình phát có thanh tua.
   const [tts, setTts] = useState(null); // { noteId, busy } khi đang tải để đọc
   const [player, setPlayer] = useState(null); // { noteId, duration, cur, playing } khi có trình phát
-  const ttsRef = useRef({ id: 0, audio: null, url: null });
+  const ttsRef = useRef({ id: 0, audio: null, url: null, marks: null, ends: null, loop: null });
+  const [level, setLevel] = useState(loadLevel);
+  const levelRef = useRef(level);
+  levelRef.current = level;
+
+  const changeLevel = (lv) => {
+    setLevel(lv);
+    saveLevel(lv); // áp dụng cho lần bấm đọc tiếp theo (audio đang phát đã tạo xong rồi)
+  };
+
+  // Lặp lại một câu: phát từ đầu câu đến cuối câu, nghỉ LOOP_GAP ms rồi phát lại, đến khi dừng
+  const [loopIdx, setLoopIdx] = useState(-1); // chỉ số câu đầu của đoạn đang lặp (trong danh sách flatSentences), -1 là không lặp
+  const [loopLast, setLoopLast] = useState(-1); // chỉ số câu cuối của đoạn đang lặp
+  const clearLoop = () => {
+    const r = ttsRef.current;
+    if (r.loop) {
+      clearInterval(r.loop.timer);
+      clearTimeout(r.loop.to);
+      r.loop = null;
+    }
+    setLoopIdx(-1);
+    setLoopLast(-1);
+  };
+  const startLoop = (idx, lastIdx = idx) => {
+    clearLoop();
+    const r = ttsRef.current;
+    const a = r.audio;
+    if (!a || !r.marks || idx < 0 || idx >= r.marks.length) return;
+    const start = r.marks[idx];
+    const rawEnd = (r.ends && r.ends[lastIdx]) || r.marks[lastIdx + 1] || a.duration || start + 3;
+    const end = Math.min(rawEnd + 0.1, isFinite(a.duration) && a.duration ? a.duration : rawEnd + 0.1); // +0.1s để không cụt đuôi câu
+    const loop = { idx, last: lastIdx, start, end, wait: false, timer: null, to: null };
+    r.loop = loop;
+    setLoopIdx(idx);
+    setLoopLast(lastIdx);
+    a.currentTime = start;
+    playSafe(a);
+    loop.timer = setInterval(() => {
+      const au = ttsRef.current.audio;
+      if (!au || ttsRef.current.loop !== loop) return clearLoop();
+      if (loop.wait || (au.paused && !au.ended)) return;
+      if (au.currentTime >= loop.end - 0.02 || au.ended) {
+        au.pause();
+        loop.wait = true;
+        loop.to = setTimeout(() => {
+          if (ttsRef.current.loop !== loop) return;
+          loop.wait = false;
+          au.currentTime = loop.start;
+          playSafe(au);
+        }, LOOP_GAP);
+      }
+    }, 30);
+  };
 
   const stopSpeak = () => {
     ttsRef.current.id++;
+    clearLoop();
     const { audio, url } = ttsRef.current;
     if (audio) {
       audio.pause();
@@ -175,17 +381,23 @@ const Notes = () => {
     if (url) URL.revokeObjectURL(url);
     ttsRef.current.audio = null;
     ttsRef.current.url = null;
+    ttsRef.current.marks = null;
+    ttsRef.current.ends = null;
     setTts(null);
     setPlayer(null);
   };
   useEffect(() => stopSpeak, []); // dừng khi rời trang
+  // Chạm sang ghi chú khác thì dừng đọc ghi chú đang phát
+  const leaveNote = (id) => {
+    if (player && player.noteId !== id) stopSpeak();
+  };
 
   // Tải một đoạn WAV từ server (đã cache thì trả về ngay)
-  const fetchChunk = async (noteId, index, text) => {
+  const fetchChunk = async (noteId, index, text, level, speakers) => {
     const res = await fetch(apiBase + "/notes-tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: noteId, index, text }),
+      body: JSON.stringify({ id: noteId, index, text, level, speakers: speakers || undefined }),
     });
     if (!(res.headers.get("content-type") || "").startsWith("audio/")) {
       const j = await res.json().catch(() => ({}));
@@ -220,44 +432,60 @@ const Notes = () => {
       str(36, "data");
       dv.setUint32(40, total * 2, true);
       let off = 44;
-      for (const d of decoded) {
+      let t0 = 0; // thời điểm bắt đầu của đoạn đang xử lý (giây)
+      const pauses = [];
+      for (let n = 0; n < decoded.length; n++) {
+        const d = decoded[n];
         const ch = d.getChannelData(0);
+        if (n > 0) pauses.push({ a: t0, b: t0, dur: 0.5 }); // chỗ nối giữa hai đoạn luôn là ranh giới câu
+        for (const p of findPauses(ch, RATE, t0)) pauses.push(p);
         for (let k = 0; k < ch.length; k++, off += 2) {
           const v = Math.max(-1, Math.min(1, ch[k]));
           dv.setInt16(off, Math.round(v < 0 ? v * 0x8000 : v * 0x7fff), true);
         }
+        t0 += ch.length / RATE;
       }
-      return new Blob([out], { type: "audio/wav" });
+      return { blob: new Blob([out], { type: "audio/wav" }), pauses, duration: total / RATE };
     } finally {
       ctx.close();
     }
   };
 
   // Đọc một dãy đoạn văn bản thành một file có thanh tua
-  const speakTexts = async (noteId, texts) => {
+  const speakTexts = async (noteId, texts, speakers, sentences, loopAt) => {
     stopSpeak();
     const mine = ttsRef.current.id;
     if (!texts.length) return;
     setTts({ noteId, busy: true });
+    const lv = levelRef.current;
     try {
       const bufs = [];
       for (let k = 0; k < texts.length; k++) {
-        bufs.push(await fetchChunk(noteId, k, texts[k]));
+        bufs.push(await fetchChunk(noteId, k, texts[k], lv, speakers));
         if (mine !== ttsRef.current.id) return; // đã bấm dừng
       }
-      const url = URL.createObjectURL(await toPcmWav(bufs));
+      const wav = await toPcmWav(bufs);
+      if (mine !== ttsRef.current.id) return;
+      const url = URL.createObjectURL(wav.blob);
       const audio = new Audio(url);
       ttsRef.current.audio = audio;
       ttsRef.current.url = url;
-      audio.onloadedmetadata = () =>
-        setPlayer((p) => p && { ...p, duration: isFinite(audio.duration) ? audio.duration : 0 });
+      const mk = sentences ? computeMarks(sentences, wav.pauses, wav.duration) : null; // chỉ khi đọc cả ghi chú
+      ttsRef.current.marks = mk ? mk.marks : null;
+      ttsRef.current.ends = mk ? mk.ends : null;
+      audio.onloadedmetadata = () => {
+          setPlayer((p) => p && { ...p, duration: isFinite(audio.duration) ? audio.duration : 0 });
+      };
       audio.ontimeupdate = () => setPlayer((p) => p && { ...p, cur: audio.currentTime });
       audio.onplay = () => setPlayer((p) => p && { ...p, playing: true });
       audio.onpause = () => setPlayer((p) => p && { ...p, playing: false });
       audio.onended = () => setPlayer((p) => p && { ...p, playing: false, cur: 0 });
       setTts(null);
       setPlayer({ noteId, duration: 0, cur: 0, playing: false });
-      await audio.play();
+      if (loopAt && ttsRef.current.marks && loopAt.from < ttsRef.current.marks.length) {
+        if (audio.readyState < 1) await new Promise((res) => audio.addEventListener("loadedmetadata", res, { once: true }));
+        startLoop(loopAt.from, loopAt.to); // đọc xong thì lặp luôn đoạn được chọn
+      } else await audio.play();
     } catch (e) {
       if (mine === ttsRef.current.id) {
         stopSpeak();
@@ -267,15 +495,134 @@ const Notes = () => {
   };
 
   // Đọc toàn bộ nội dung ghi chú (tách thành đoạn dưới 3000 ký tự để tiết kiệm yêu cầu)
-  const speakNote = (note) => speakTexts(note.id, chunkText((note.content || "").trim(), 3000)); // đoạn lớn để ít yêu cầu Gemini
+  const speakNote = (note) => {
+    const content = (note.content || "").trim();
+    const speakers = detectSpeakers(content);
+    // đoạn lớn để ít yêu cầu Gemini; hội thoại thì cắt theo dòng để giữ nhãn người nói
+    return speakTexts(note.id, speakers ? dialogueChunks(content, 3000) : chunkText(content, 3000), speakers, flatSentences(note.content, speakers));
+  };
 
   const togglePlay = () => {
-    const a = ttsRef.current.audio;
+    const r = ttsRef.current;
+    const a = r.audio;
     if (!a) return;
+    if (r.loop) {
+      const lp = r.loop;
+      // đang lặp: bấm dừng chỉ tạm dừng, vẫn giữ chế độ lặp
+      if (!a.paused) {
+        a.pause();
+        return;
+      }
+      // bấm phát tiếp (kể cả lúc đang nghỉ giữa hai lần lặp): phát lại và tiếp tục lặp
+      clearTimeout(lp.to);
+      lp.wait = false;
+      if (a.currentTime < lp.start || a.currentTime >= lp.end - 0.02) a.currentTime = lp.start;
+      playSafe(a);
+      return;
+    }
     if (a.paused) a.play();
     else a.pause();
   };
+  // Tua tới / lui theo câu (khi đọc cả ghi chú); đọc một câu lẻ thì tua 5 giây
+  const stepSentence = (dir) => {
+    const a = ttsRef.current.audio;
+    if (!a) return;
+    clearLoop();
+    const marks = ttsRef.current.marks;
+    const t = a.currentTime;
+    let target;
+    if (marks && marks.length > 1) {
+      const i = sentenceAt(marks, t);
+      if (dir > 0) target = i + 1 < marks.length ? marks[i + 1] : null;
+      else target = i === 0 || t - marks[i] > 1.5 ? marks[i] : marks[i - 1]; // lui: về đầu câu hiện tại nếu đã nghe một lúc, ngược lại về câu trước
+    } else target = t + dir * 5;
+    if (target == null) return;
+    target = Math.max(0, Math.min(target, (isFinite(a.duration) ? a.duration : target) - 0.05));
+    a.currentTime = target;
+    setPlayer((p) => p && { ...p, cur: target });
+  };
+
+  // Bấm nút lặp ở một câu: bật / tắt lặp. Chưa có audio của ghi chú thì tạo (đọc cả ghi chú, thường đã có cache) rồi lặp câu đó.
+  const repeatSentence = (note, line, part) => {
+    const speakers = detectSpeakers(note.content);
+    const idx = flatSentences(note.content, speakers).findIndex((x) => x.line === line && x.part === part);
+    if (idx < 0) return;
+    const r = ttsRef.current;
+    if (r.loop && r.loop.idx === idx && player && player.noteId === note.id) {
+      clearLoop(); // bấm lại đúng câu đang lặp: tắt lặp và dừng
+      r.audio && r.audio.pause();
+      return;
+    }
+    if (player && player.noteId === note.id && r.audio && r.marks) {
+      startLoop(idx, idx);
+      return;
+    }
+    const content = (note.content || "").trim();
+    speakTexts(note.id, speakers ? dialogueChunks(content, 3000) : chunkText(content, 3000), speakers, flatSentences(note.content, speakers), { from: idx, to: idx });
+  };
+
+  // Bấm nút lặp ở một dòng: lặp cả dòng (từ câu đầu đến câu cuối của dòng)
+  const repeatLine = (note, line) => {
+    const speakers = detectSpeakers(note.content);
+    const rg = lineRanges(note.content, speakers).get(line);
+    if (!rg) return;
+    const r = ttsRef.current;
+    if (r.loop && r.loop.idx === rg.from && r.loop.last === rg.to && player && player.noteId === note.id) {
+      clearLoop(); // bấm lại đúng dòng đang lặp: tắt lặp và dừng
+      r.audio && r.audio.pause();
+      return;
+    }
+    if (player && player.noteId === note.id && r.audio && r.marks) {
+      startLoop(rg.from, rg.to);
+      return;
+    }
+    const content = (note.content || "").trim();
+    speakTexts(note.id, speakers ? dialogueChunks(content, 3000) : chunkText(content, 3000), speakers, flatSentences(note.content, speakers), rg);
+  };
+
+  // Cuộn câu đang đọc vào vùng nhìn thấy khi chuyển câu
+  const curIdx = player && ttsRef.current.marks ? sentenceAt(ttsRef.current.marks, player.cur) : -1;
+  useEffect(() => {
+    if (curIdx < 0) return;
+    const el = document.querySelector(".nt .cur");
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [curIdx]);
+
+  // Phím cách: tạm dừng / phát tiếp audio đang đọc (không áp dụng khi đang gõ chữ hoặc đang mở hộp thoại)
+  useEffect(() => {
+    let swallow = false;
+    const typing = (t) => !!t && (t.isContentEditable || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || (t.tagName === "INPUT" && t.type !== "range"));
+    const onDown = (e) => {
+      if ((e.code === "ArrowLeft" || e.code === "ArrowRight") && !(e.ctrlKey || e.metaKey || e.altKey || e.shiftKey)) {
+        // thanh tua (input range) tự dùng mũi tên nên không chen vào khi nó đang được focus
+        if (!ttsRef.current.audio || typing(e.target) || (e.target && e.target.tagName === "INPUT") || document.querySelector(".nt .overlay")) return;
+        e.preventDefault();
+        stepSentence(e.code === "ArrowRight" ? 1 : -1);
+        return;
+      }
+      if (e.code !== "Space" || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (!ttsRef.current.audio || typing(e.target) || document.querySelector(".nt .overlay")) return;
+      e.preventDefault(); // không cuộn trang, không "bấm" nút đang được focus (nút Đọc sẽ dừng hẳn audio)
+      e.stopPropagation();
+      swallow = true;
+      if (!e.repeat) togglePlay();
+    };
+    const onUp = (e) => {
+      if (e.code !== "Space" || !swallow) return;
+      swallow = false;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    window.addEventListener("keydown", onDown, true);
+    window.addEventListener("keyup", onUp, true);
+    return () => {
+      window.removeEventListener("keydown", onDown, true);
+      window.removeEventListener("keyup", onUp, true);
+    };
+  }, []);
+
   const seek = (t) => {
+    clearLoop();
     const a = ttsRef.current.audio;
     if (a) a.currentTime = t;
     setPlayer((p) => p && { ...p, cur: t });
@@ -320,9 +667,10 @@ const Notes = () => {
     if (!title) return "Hãy nhập tiêu đề.";
     const now = Date.now();
     const existing = draft.id ? notes.find((n) => n.id === draft.id) : null;
+    const compare = draft.compare || "";
     const note = existing
-      ? { ...existing, title, content: draft.content, updatedAt: now, createdAt: createdOf(existing) }
-      : { id: newId(), title, content: draft.content, updatedAt: now, createdAt: now };
+      ? { ...existing, title, content: draft.content, compare, updatedAt: now, createdAt: createdOf(existing) }
+      : { id: newId(), title, content: draft.content, compare, updatedAt: now, createdAt: now };
     commit(existing ? notes.map((n) => (n.id === note.id ? note : n)) : [note, ...notes]);
     setSelId(note.id);
     setSync({ busy: true, text: "Đang lưu…", err: false });
@@ -361,19 +709,31 @@ const Notes = () => {
     setSync({ busy: false, text: s2.text, err: s2.err });
   };
 
-  const openEdit = (note) => setModal({ id: note.id, title: note.title, content: note.content || "", err: "" });
+  const openEdit = (note) => setModal({ id: note.id, title: note.title, content: note.content || "", compare: note.compare || "", err: "" });
 
   // Nội dung có tô sáng từ đã lưu, bôi đen để dịch, rê chuột vào từ đã lưu để xem nghĩa (dùng chung cho cả hai chế độ)
   // Chặn sự kiện bôi đen / dịch khi bấm icon đọc câu
   const stopAll = (e) => e.stopPropagation();
-  const renderText = (note, cls) => (
+  const renderText = (note, cls) => {
+    const lines = (note.content || "").split("\n");
+    const speakers = detectSpeakers(note.content);
+    // câu đang đọc (chỉ khi đọc cả ghi chú này): tô sáng
+    const marks = player && player.noteId === note.id ? ttsRef.current.marks : null;
+    const hi = marks ? sentenceAt(marks, player.cur) : -1;
+    const idxOf = marks ? new Map(flatSentences(note.content, speakers).map((x, n) => [x.line + "-" + x.part, n])) : null;
+    const ranges = lineRanges(note.content, speakers);
+    const cmpLines = String(note.compare || "").split("\n");
+    return (
     <div
       className={cls}
       {...hoverSavedHandlers(openTranslate)}
       {...wordSelectHandlers({ onWord: openTranslate })}
       {...swipeSelectHandlers({ onWord: openTranslate })}
     >
-      {(note.content || "").split("\n").map((line, i) => (
+      {lines.map((line, i) => {
+        const rg = ranges.get(i);
+        const cmp = cmpLines[i] && cmpLines[i].trim() ? cmpLines[i] : null;
+        return (
         <div key={i} data-sub-seg="1">
           {splitSentences(line).map((part, k) => {
             const lead = part.match(/^\s*/)[0];
@@ -381,12 +741,16 @@ const Notes = () => {
             return (
               <React.Fragment key={k}>
                 {lead}
-                {highlightSaved(core, savedMatcher, note.id + "-" + i + "-" + k)}
+                {idxOf && idxOf.get(i + "-" + k) === hi ? (
+                  <span className="cur">{highlightSaved(core, savedMatcher, note.id + "-" + i + "-" + k)}</span>
+                ) : (
+                  highlightSaved(core, savedMatcher, note.id + "-" + i + "-" + k)
+                )}
                 <button
                   type="button"
-                  className="snd"
-                  title="Đọc câu này"
-                  aria-label="Đọc câu này"
+                  className={"snd" + (idxOf && loopIdx >= 0 && idxOf.get(i + "-" + k) === loopIdx && loopLast === loopIdx ? " on" : "")}
+                  title="Lặp lại câu này"
+                  aria-label="Lặp lại câu này"
                   onMouseDown={stopAll}
                   onMouseUp={stopAll}
                   onDoubleClick={stopAll}
@@ -394,21 +758,50 @@ const Notes = () => {
                   onTouchEnd={stopAll}
                   onClick={(e) => {
                     e.stopPropagation();
-                    speakTexts(note.id, [core]);
+                    repeatSentence(note, i, k);
                   }}
                 >
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M11 5 6 9H2v6h4l5 4V5z" />
-                    <path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14" />
+                    <path d="m17 2 4 4-4 4" />
+                    <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
+                    <path d="m7 22-4-4 4-4" />
+                    <path d="M21 13v1a4 4 0 0 1-4 4H3" />
                   </svg>
                 </button>
               </React.Fragment>
             );
           })}
+          {rg && (
+            <button
+              type="button"
+              className={"snd snd-line" + (loopIdx === rg.from && loopLast === rg.to ? " on" : "")}
+              title="Lặp lại cả dòng này"
+              aria-label="Lặp lại cả dòng này"
+              onMouseDown={stopAll}
+              onMouseUp={stopAll}
+              onDoubleClick={stopAll}
+              onTouchStart={stopAll}
+              onTouchEnd={stopAll}
+              onClick={(e) => {
+                e.stopPropagation();
+                repeatLine(note, i);
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m17 2 4 4-4 4" />
+                <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
+                <path d="m7 22-4-4 4-4" />
+                <path d="M21 13v1a4 4 0 0 1-4 4H3" />
+              </svg>
+            </button>
+          )}
+          {cmp && <div className="cmp">{cmp}</div>}
         </div>
-      ))}
+        );
+      })}
     </div>
-  );
+    );
+  };
 
   return (
     <div className={"nt" + (player ? " has-player" : "")}>
@@ -419,6 +812,13 @@ const Notes = () => {
           <Link className="btn" to="/">← Trang chủ</Link>
           <h1>Ghi chú</h1>
           <span className="sp" />
+          <Select
+            className="lvl-pick"
+            value={level}
+            onChange={changeLevel}
+            title="Trình độ nghe: áp dụng cho lần đọc tiếp theo"
+            options={LEVELS.map((l) => ({ value: l.id, label: `${l.id} · ${l.label}` }))}
+          />
           <button type="button" className="btn" onClick={() => changeView(view === "split" ? "stack" : "split")}>
             {view === "split" ? "Xem liền nhau" : "Xem danh sách"}
           </button>
@@ -434,7 +834,7 @@ const Notes = () => {
         <div className="stack">
           {notes.length === 0 && <div className="empty">Chưa có ghi chú. Bấm “+ Thêm” để tạo.</div>}
           {notes.map((n) => (
-            <div className="blk" key={n.id}>
+            <div className="blk" key={n.id} onPointerDown={() => leaveNote(n.id)}>
               <h3>
                 <span>{n.title}</span>
                 <span className="sp" />
@@ -453,7 +853,7 @@ const Notes = () => {
                     <button
                       type="button"
                       className="btn sm"
-                      onClick={() => setInline({ id: n.id, title: n.title, content: n.content || "", err: "" })}
+                      onClick={() => setInline({ id: n.id, title: n.title, content: n.content || "", compare: n.compare || "", err: "" })}
                     >
                       Sửa
                     </button>
@@ -480,6 +880,13 @@ const Notes = () => {
                     value={inline.content}
                     onChange={(e) => setInline({ ...inline, content: e.target.value })}
                   />
+                  <textarea
+                    aria-label="Đối chiếu"
+                    placeholder="Đối chiếu (mỗi dòng tương ứng một dòng nội dung)"
+                    rows={Math.max(3, (inline.compare || "").split("\n").length + 1)}
+                    value={inline.compare || ""}
+                    onChange={(e) => setInline({ ...inline, compare: e.target.value })}
+                  />
                   {inline.err && <span className="status err">{inline.err}</span>}
                 </div>
               ) : (
@@ -493,7 +900,7 @@ const Notes = () => {
           <div className="list">
             {notes.length === 0 && <div className="empty">Chưa có ghi chú. Bấm “+ Thêm” để tạo.</div>}
             {notes.map((n) => (
-              <div key={n.id} className={"item" + (current && current.id === n.id ? " on" : "")} onClick={() => setSelId(n.id)}>
+              <div key={n.id} className={"item" + (current && current.id === n.id ? " on" : "")} onClick={() => { leaveNote(n.id); setSelId(n.id); }}>
                 <b>{n.title}</b>
                 <small>{fmtDate(createdOf(n))}</small>
               </div>
@@ -526,8 +933,14 @@ const Notes = () => {
 
       {player && (
         <div className="player">
+          <button type="button" className="btn" onClick={() => stepSentence(-1)} title="Câu trước (←)" aria-label="Câu trước">
+            ⏮
+          </button>
           <button type="button" className="btn" onClick={togglePlay}>
             {player.playing ? "❚❚" : "▶"}
+          </button>
+          <button type="button" className="btn" onClick={() => stepSentence(1)} title="Câu sau (→)" aria-label="Câu sau">
+            ⏭
           </button>
           <input
             type="range"
@@ -569,6 +982,10 @@ const Notes = () => {
             <label>
               Nội dung
               <textarea value={modal.content} onChange={(e) => setModal({ ...modal, content: e.target.value })} />
+            </label>
+            <label>
+              Đối chiếu (mỗi dòng tương ứng một dòng nội dung)
+              <textarea value={modal.compare || ""} onChange={(e) => setModal({ ...modal, compare: e.target.value })} />
             </label>
             {modal.err && <span className="status err">{modal.err}</span>}
             <div className="actions">

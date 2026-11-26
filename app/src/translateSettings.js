@@ -11,15 +11,19 @@ const Guide = ({ title, children }) => (
   </details>
 );
 
+const fmtSec = (sec) => (sec < 90 ? sec + " giây" : sec < 5400 ? Math.ceil(sec / 60) + " phút" : Math.ceil(sec / 3600) + " giờ");
+const scopeLabel = (scope) => (scope === "translate" ? "dịch" : scope.startsWith("tts:") ? "đọc (" + scope.slice(4) + ")" : scope);
+
 // ---------- Cài đặt: ngôn ngữ đích, Gemini, đồng bộ Google Sheet ----------
 const Settings = ({ apiBase }) => {
   const [cfg, setCfg] = useState(null);
   const [target, setTargetState] = useState(getTarget());
-  const [gKey, setGKey] = useState("");
+  const [gKeys, setGKeys] = useState(""); // key mới cần thêm, mỗi dòng một key
   const [gModel, setGModel] = useState("");
   const [sUrl, setSUrl] = useState("");
   const [sSecret, setSSecret] = useState("");
   const [msg, setMsg] = useState({ g: null, s: null, t: null });
+  const [testLines, setTestLines] = useState([]);
   const say = (k, text, ok) => setMsg((m) => ({ ...m, [k]: text ? { text, ok } : null }));
 
   const load = () =>
@@ -47,23 +51,33 @@ const Settings = ({ apiBase }) => {
   };
   const saveGemini = async () => {
     const body = { geminiModel: gModel };
-    if (gKey.trim()) body.geminiKey = gKey; // để trống = giữ key cũ
+    if (gKeys.trim()) body.addGeminiKeys = gKeys; // để trống = giữ danh sách key cũ
     const r = await post("/translate-config", body);
     if (r.ok) {
-      setGKey("");
+      setGKeys("");
       await load();
     }
-    say("g", r.ok ? "Đã lưu ✓" : r.error, r.ok);
+    say("g", r.ok ? `Đã lưu ✓ (thêm ${r.added || 0} key${r.skipped ? `, bỏ ${r.skipped} key trùng` : ""}; hiện có ${r.total})` : r.error, r.ok);
   };
-  const clearGemini = async () => {
-    const r = await post("/translate-config", { geminiKey: "" });
+  const removeKey = async (id) => {
+    const r = await post("/translate-config", { removeGeminiKey: id });
     if (r.ok) await load();
     say("g", r.ok ? "Đã xóa key ✓" : r.error, r.ok);
   };
+  const clearGemini = async () => {
+    if (!window.confirm("Xóa tất cả key Gemini?")) return;
+    const r = await post("/translate-config", { clearGeminiKeys: true });
+    if (r.ok) await load();
+    say("g", r.ok ? "Đã xóa hết key ✓" : r.error, r.ok);
+  };
   const testGemini = async () => {
     say("g", "Đang thử…", true);
-    const r = await post("/gemini-test", { key: gKey, model: gModel });
-    say("g", r.ok ? `Dùng được ✓ (they're all over him → ${r.sample})` : r.error, r.ok);
+    setTestLines([]);
+    const r = await post("/gemini-test", { key: gKeys, model: gModel });
+    // Thử các key vừa nhập (chưa lưu); không nhập gì thì thử tất cả key đã lưu
+    setTestLines((r.results || []).map((x) => ({ ok: x.ok, text: `…${x.hint}: ${x.ok ? `dùng được ✓ (they're all over him → ${x.sample})` : x.error}` })));
+    say("g", r.ok ? (r.results || []).filter((x) => x.ok).length + "/" + (r.results || []).length + " key dùng được" : r.error, r.ok);
+    await load(); // cập nhật trạng thái nghỉ của từng key
   };
   const saveSync = async () => {
     const body = { syncUrl: sUrl };
@@ -99,13 +113,41 @@ const Settings = ({ apiBase }) => {
       <Guide title="Hướng dẫn: lấy và cấu hình Gemini">
         <li>Không bắt buộc. Nếu bỏ trống key, cụm từ và câu sẽ được dịch bằng Google Translate.</li>
         <li>Vào Google AI Studio (aistudio.google.com/apikey), đăng nhập bằng tài khoản Google và bấm "Create API key".</li>
-        <li>Dán key vào ô API key, bấm Lưu, sau đó bấm Thử để kiểm tra key dùng được. Nếu thành công sẽ hiện một câu dịch mẫu.</li>
+        <li>Có thể thêm nhiều key (mỗi dòng một key, tối đa 20), nên lấy từ các dự án Google khác nhau vì hạn mức tính theo dự án. Dán vào ô bên dưới, bấm Lưu, rồi bấm Thử.</li>
+        <li>Server gọi lần lượt từng key. Key hết hạn mức hoặc bị lỗi sẽ được cho nghỉ một thời gian và chuyển sang key kế. Key chạy được sẽ được ghi nhớ và thử trước ở lần gọi sau, nên không bị lặp lại các key đã hỏng.</li>
         <li>Model mặc định là gemini-flash-lite-latest. Chỉ đổi khi bạn biết rõ model khác.</li>
-        <li>Key được lưu trên máy chạy server, không gửi về trình duyệt.</li>
+        <li>Key được lưu trên máy chạy server, không gửi về trình duyệt (danh sách chỉ hiện 4 ký tự cuối).</li>
       </Guide>
+      {cfg.geminiKeys && cfg.geminiKeys.length > 0 && (
+        <div style={{ margin: "6px 0 10px" }}>
+          {cfg.geminiKeys.map((k, i) => (
+            <div className="row" key={k.id}>
+              <code>
+                #{i + 1} …{k.hint}
+              </code>
+              {k.active && <span className="ok">đang dùng</span>}
+              {k.cooling.map((c) => (
+                <span className="err" key={c.scope}>
+                  {scopeLabel(c.scope)}: nghỉ {fmtSec(c.sec)}
+                </span>
+              ))}
+              <button className="btn" onClick={() => removeKey(k.id)}>
+                Xóa
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       <label>
-        API key {cfg.hasGeminiKey ? "(đã có key, để trống nếu giữ nguyên)" : "(chưa có, bỏ trống thì dùng Google Translate)"}
-        <input type="password" value={gKey} onChange={(e) => setGKey(e.target.value)} autoComplete="off" placeholder={cfg.hasGeminiKey ? "••••••••" : ""} />
+        {cfg.hasGeminiKey ? "Thêm API key (mỗi dòng một key, để trống nếu không thêm)" : "API key (mỗi dòng một key, bỏ trống thì dùng Google Translate)"}
+        <textarea
+          rows={3}
+          value={gKeys}
+          onChange={(e) => setGKeys(e.target.value)}
+          autoComplete="off"
+          spellCheck={false}
+          style={{ width: "100%", padding: "8px 10px", border: "1px solid var(--line, #3e4451)", borderRadius: 8, background: "transparent", color: "inherit", font: "inherit" }}
+        />
       </label>
       <label>
         Model
@@ -120,11 +162,20 @@ const Settings = ({ apiBase }) => {
         </button>
         {cfg.hasGeminiKey && (
           <button className="btn" onClick={clearGemini}>
-            Xóa key
+            Xóa tất cả key
           </button>
         )}
         <Msg k="g" />
       </div>
+      {testLines.length > 0 && (
+        <div style={{ whiteSpace: "pre-wrap", fontSize: 13, margin: "4px 0 10px" }}>
+          {testLines.map((l, i) => (
+            <div key={i} className={l.ok ? "ok" : "err"}>
+              {l.text}
+            </div>
+          ))}
+        </div>
+      )}
 
       <h2>Đồng bộ Google Sheet</h2>
       <Guide title="Hướng dẫn: kết nối Google Sheet">
