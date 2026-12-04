@@ -1,5 +1,5 @@
 /* eslint-disable react-hooks/exhaustive-deps */
-import React, { useEffect, useLayoutEffect, useState, useRef } from "react";
+import React, { useEffect, useLayoutEffect, useState, useRef, useMemo } from "react";
 import fileIcon from "./file.png";
 import folderIcon from "./folder.png";
 import "./App.css";
@@ -114,6 +114,44 @@ const cueIndexStore = makeCueStore(-1);
 const gapStore = makeCueStore(null);
 
 // Khung danh sách cue: tự đăng ký dòng đang phát và khoảng trống, nên đổi dòng chỉ render lại khung này
+// Chapter: mỗi dòng dạng "* Tên (Nghĩa) — [[mm:ss](link&t=giây)]"
+const timeToSec = (t) => t.split(":").reduce((acc, v) => acc * 60 + Number(v), 0);
+const parseChapters = (text) => {
+  const out = [];
+  String(text || "")
+    .split("\n")
+    .forEach((raw) => {
+      const line = raw.trim().replace(/^[*\-•]\s*/, "");
+      const m = line.match(/\[\[(\d{1,2}(?::\d{2}){1,2})\]|(\d{1,2}:\d{2}(?::\d{2})?)/);
+      if (!m) return;
+      const tp = line.match(/[?&]t=(\d+)/);
+      const start = tp ? Number(tp[1]) : timeToSec(m[1] || m[2]);
+      const head = line.slice(0, m.index).replace(/[\s—–\-\[]+$/, "").trim(); // bỏ dấu gạch, khoảng trắng và "[" còn sót lại trước mốc thời gian
+      const vi = head.match(/\(([^()]*)\)\s*$/);
+      const title = vi ? head.slice(0, vi.index).trim() : head;
+      if (!title) return;
+      out.push({ title, vi: vi ? vi[1].trim() : "", start });
+    });
+  return out;
+};
+const fmtChapterTime = (sec) => {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const ss = Math.floor(sec % 60);
+  const p = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${p(h)}:${p(m)}:${p(ss)}` : `${p(m)}:${p(ss)}`;
+};
+const CHAP_BTN = {
+  padding: "4px 10px",
+  background: "none",
+  border: "1px solid #444",
+  borderRadius: 6,
+  color: "#ccc",
+  cursor: "pointer",
+  font: "inherit",
+  fontSize: 13,
+};
+
 function CueRows({ cueList, audioOnly, fsSide, touch, seekToCue, savedMatcher, formatClock, loopIndex, toggleLoop }) {
   const cueIndex = useStoreValue(cueIndexStore);
   const gap = useStoreValue(gapStore);
@@ -624,6 +662,43 @@ const Home = (props) => {
     } catch (e) {}
   }, [subFont]);
   const [cuePanelHidden, setCuePanelHidden] = useState(false); // ẩn khung phụ đề bên phải (danh sách câu)
+  // Khung bên phải có 2 tab: Transcript (phụ đề) và Chapter (danh sách chương, lưu theo từng file)
+  const [sideTab, setSideTab] = useState("transcript");
+  const chapterKey = `chapters:${pathViewFile}`;
+  const [chapterText, setChapterText] = useState("");
+  const [chapterDraft, setChapterDraft] = useState("");
+  const [chapterEditing, setChapterEditing] = useState(false);
+  useEffect(() => {
+    let t = "";
+    try {
+      t = localStorage.getItem(chapterKey) || "";
+    } catch (e) {}
+    setChapterText(t);
+    setChapterDraft(t);
+    setChapterEditing(!parseChapters(t).length);
+  }, [chapterKey]);
+  const chapters = useMemo(() => parseChapters(chapterText), [chapterText]);
+  const chapterNowSec = (state.played || 0) * (state.duration || 0);
+  const chapterIdx = chapters.reduce((acc, c, i) => (c.start <= chapterNowSec + 0.5 ? i : acc), -1);
+  const saveChapters = (text) => {
+    try {
+      if (text.trim()) localStorage.setItem(chapterKey, text);
+      else localStorage.removeItem(chapterKey);
+    } catch (e) {}
+    setChapterText(text);
+    setChapterDraft(text);
+    setChapterEditing(!parseChapters(text).length);
+  };
+  const seekToChapter = (ch) => {
+    const player = playerRef.current;
+    if (!player) return;
+    const target = Math.max(ch.start, 0);
+    player.seekTo(target, "seconds");
+    scheduleSeekSave();
+    setLoopIndex(-1);
+    setStateElm({ playing: true, ...(state.duration > 0 ? { played: target / state.duration } : {}) });
+    markSeek();
+  };
   // CC: bật/tắt phụ đề vẽ trên video (không ảnh hưởng khung phụ đề bên phải)
   const [subOverlayOff, setSubOverlayOff] = useState(() => {
     try {
@@ -3280,7 +3355,113 @@ const Home = (props) => {
                       borderRadius: fsSide ? 0 : "6px"
                     }}
                   >
-                    {!activeSubLang ? (
+                    <div
+                      style={{
+                        position: "sticky",
+                        top: 0,
+                        zIndex: 2,
+                        display: "flex",
+                        background: "#141414",
+                        borderBottom: "1px solid #2a2a2a",
+                      }}
+                    >
+                      {[
+                        ["transcript", "Transcript"],
+                        ["chapter", "Chapter"],
+                      ].map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setSideTab(key)}
+                          style={{
+                            flex: 1,
+                            padding: "8px 6px",
+                            background: "none",
+                            border: 0,
+                            borderBottom: sideTab === key ? "2px solid #ffd700" : "2px solid transparent",
+                            color: sideTab === key ? "#fff" : "#888",
+                            cursor: "pointer",
+                            font: "inherit",
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {sideTab === "chapter" ? (
+                      chapterEditing || !chapters.length ? (
+                        <div style={{ padding: "12px" }}>
+                          <div style={{ color: "#aaa", marginBottom: 6 }}>Dán danh sách chapter (mỗi dòng một chapter)</div>
+                          <textarea
+                            value={chapterDraft}
+                            onChange={(e) => setChapterDraft(e.target.value)}
+                            rows={12}
+                            placeholder={"* Ordering food at a restaurant (Gọi món tại nhà hàng) — [[00:00](...)]"}
+                            style={{
+                              width: "100%",
+                              boxSizing: "border-box",
+                              background: "#1e1e1e",
+                              color: "#ddd",
+                              border: "1px solid #333",
+                              borderRadius: 6,
+                              padding: 8,
+                              font: "inherit",
+                              fontSize: 13,
+                            }}
+                          />
+                          <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                            <button type="button" style={CHAP_BTN} onClick={() => saveChapters(chapterDraft)}>
+                              Lưu chapter
+                            </button>
+                            {chapters.length > 0 && (
+                              <button type="button" style={CHAP_BTN} onClick={() => setChapterEditing(false)}>
+                                Huỷ
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <div style={{ padding: "6px 0" }}>
+                          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, padding: "4px 12px" }}>
+                            <button
+                              type="button"
+                              style={CHAP_BTN}
+                              onClick={() => {
+                                setChapterDraft(chapterText);
+                                setChapterEditing(true);
+                              }}
+                            >
+                              Sửa
+                            </button>
+                            <button type="button" style={CHAP_BTN} onClick={() => saveChapters("")}>
+                              Xoá
+                            </button>
+                          </div>
+                          {chapters.map((ch, i) => (
+                            <div
+                              key={i}
+                              onClick={() => seekToChapter(ch)}
+                              style={{
+                                display: "flex",
+                                gap: 10,
+                                padding: "8px 12px",
+                                cursor: "pointer",
+                                background: i === chapterIdx ? "#2a2a2a" : "transparent",
+                                borderLeft: i === chapterIdx ? "3px solid #ffd700" : "3px solid transparent",
+                              }}
+                            >
+                              <span style={{ color: "#8ab4f8", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
+                                {fmtChapterTime(ch.start)}
+                              </span>
+                              <span>
+                                <div style={{ color: "#eee" }}>{ch.title}</div>
+                                {ch.vi && <div style={{ color: "#999", fontSize: "0.9em" }}>{ch.vi}</div>}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )
+                    ) : !activeSubLang ? (
                       <div style={{ padding: "16px", color: "#888" }}>Phụ đề đang tắt. Bật phụ đề ở nút CC để xem danh sách.</div>
                     ) : _.isEmpty(cueList) ? (
                       <div style={{ padding: "16px", color: "#888" }}>Đang tải phụ đề...</div>
