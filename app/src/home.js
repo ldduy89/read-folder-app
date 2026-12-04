@@ -624,6 +624,21 @@ const Home = (props) => {
     } catch (e) {}
   }, [subFont]);
   const [cuePanelHidden, setCuePanelHidden] = useState(false); // ẩn khung phụ đề bên phải (danh sách câu)
+  // CC: bật/tắt phụ đề vẽ trên video (không ảnh hưởng khung phụ đề bên phải)
+  const [subOverlayOff, setSubOverlayOff] = useState(() => {
+    try {
+      return localStorage.getItem("subOverlayOff") === "1";
+    } catch (e) {
+      return false;
+    }
+  });
+  const toggleSubOverlay = () => {
+    const v = !subOverlayOff;
+    setSubOverlayOff(v);
+    try {
+      localStorage.setItem("subOverlayOff", v ? "1" : "0");
+    } catch (e) {}
+  };
   // Kiểu hiển thị phụ đề trên video: "classic" (như cũ) hoặc "slide" (trượt lên)
   const [subStyle, setSubStyle] = useState(() => {
     try {
@@ -2718,8 +2733,8 @@ const Home = (props) => {
                       />
                     )}
 
-                    {!audioOnly && subStyle === "slide" && <SlideSubtitleLayer rect={picRect} lang={activeSubLang} secondary={secLang} controlsHidden={controlsHidden} saved={savedMatcher} hover={isMouse && !touch} onWord={wordStable} />}
-                    {!audioOnly && (
+                    {!audioOnly && !subOverlayOff && subStyle === "slide" && <SlideSubtitleLayer rect={picRect} lang={activeSubLang} secondary={secLang} controlsHidden={controlsHidden} saved={savedMatcher} hover={isMouse && !touch} onWord={wordStable} />}
+                    {!audioOnly && !subOverlayOff && (
                       <SubtitleLayer
                         meta={assMeta}
                         rect={picRect}
@@ -3040,6 +3055,15 @@ const Home = (props) => {
                             )}
                           </MenuPanel>
                         </BarButton>
+                        {!_.isEmpty(subtitles) && (
+                          <BarButton
+                            name="v-cc"
+                            id="play_cc"
+                            style={hideExtraIcons ? { display: "none" } : undefined}
+                            onClick={toggleSubOverlay}
+                            icon={<CcIcon height="100%" width="100%" style={{ fill: "none", color: "#fff", opacity: subOverlayOff ? 0.35 : 0.85 }} />}
+                          />
+                        )}
                         <BarButton
                           name="v-subtitle"
                           id="play_7"
