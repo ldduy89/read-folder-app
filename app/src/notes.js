@@ -212,10 +212,63 @@ const splitSentences = (line) => {
   if (start < line.length) out.push(line.slice(start));
   return out.filter((p) => p.trim());
 };
+// ---- Chỉnh điểm kết thúc từng câu bằng tay ----
+// Lưu theo ghi chú: { [noteId]: { "line-part": { end, text } } }. Kèm text để bỏ qua khi nội dung câu đã đổi.
+const END_KEY = "notes-end-overrides";
+const loadEnds = () => {
+  try {
+    return JSON.parse(localStorage.getItem(END_KEY) || "{}");
+  } catch (e) {
+    return {};
+  }
+};
+const saveEnds = (o) => localStorage.setItem(END_KEY, JSON.stringify(o));
+// Hiện / ẩn các nút tùy chỉnh của từng câu (mặc định ẩn, chỉ còn nút lặp cả dòng màu vàng)
+const SHOW_TOOLS_KEY = "notes-show-tools";
+const loadShowTools = () => {
+  try {
+    return localStorage.getItem(SHOW_TOOLS_KEY) === "1";
+  } catch (e) {
+    return false;
+  }
+};
+// Áp các mốc đã chỉnh tay (đầu / cuối câu) lên mảng mốc tự động marks, ends. Chỉ dùng mục còn khớp nội dung câu.
+// Mốc chỉnh gắn với trình độ (A1..C2) vì tốc độ đọc khác nhau thì thời lượng và quãng lặng khác nhau.
+const epKey = (noteId, lv) => noteId + "|" + lv;
+const applySentenceOverrides = (noteId, lv, sentences, marks, ends, D) => {
+  const saved = loadEnds()[epKey(noteId, lv)] || {};
+  sentences.forEach((x, n) => {
+    const s0 = saved[x.line + "-" + x.part];
+    if (!s0 || s0.text !== x.text) return;
+    if (Number.isFinite(s0.start) && s0.start > 0 && s0.start < D && (n === 0 || s0.start > marks[n - 1] + 0.1)) {
+      marks[n] = s0.start;
+      if (n > 0 && ends[n - 1] > s0.start - 0.02) ends[n - 1] = Math.max(s0.start - 0.02, marks[n - 1] + 0.05);
+    }
+    if (Number.isFinite(s0.end) && s0.end > marks[n] + 0.1) ends[n] = Math.min(s0.end, D);
+  });
+};
+
 const fmtClock = (sec) => {
   const t = Math.floor(sec || 0);
   return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0");
 };
+// Tốc độ phát (giữ nguyên cao độ nhờ playbackRate của trình phát)
+const RATE_KEY = "notes-play-rate";
+const RATES = ["0.5", "0.75", "1", "1.25", "1.5", "2"];
+const loadRate = () => {
+  try {
+    const v = localStorage.getItem(RATE_KEY);
+    return RATES.includes(v) ? v : "1";
+  } catch (e) {
+    return "1";
+  }
+};
+const saveRate = (v) => {
+  try {
+    localStorage.setItem(RATE_KEY, v);
+  } catch (e) {}
+};
+
 const fmtDate = (ts) => (ts ? new Date(ts).toLocaleDateString("vi-VN") : "");
 // Ghi chú cũ chưa có ngày tạo thì dùng ngày cập nhật
 const createdOf = (n) => n.createdAt || n.updatedAt;
@@ -251,7 +304,7 @@ const CSS = `
 .nt .view h2{margin:0 0 4px;font-size:20px;word-break:break-word}
 .nt .view .actions{display:flex;gap:8px;margin:12px 0}
 .nt .content{word-break:break-word;padding-top:10px;border-top:1px solid var(--line)}
-.nt .content>div,.nt .txt>div{white-space:pre-wrap;min-height:1.5em;font-size:16px;line-height:1.5;user-select:text;-webkit-user-select:text}
+.nt .content>div,.nt .txt>div{white-space:pre-wrap;min-height:1.5em;font-size:20px;line-height:1.5;user-select:text;-webkit-user-select:text}
 .nt .content [data-sub-hit],.nt .txt [data-sub-hit]{cursor:pointer}
 .nt .snd{display:inline-flex;align-items:center;vertical-align:middle;margin:0 4px;padding:2px;border:0;border-radius:4px;background:none;color:var(--muted);cursor:pointer;user-select:none;-webkit-user-select:none}
 .nt .snd:hover{color:var(--accent);background:var(--hover)}
@@ -271,6 +324,9 @@ const CSS = `
 .nt .snd.snd-line{color:#e5c07b}
 .nt .snd.snd-line:hover{color:#e5c07b;background:rgba(229,192,123,.12)}
 .nt .snd.snd-line.on{color:#e5c07b;background:rgba(229,192,123,.18)}
+.nt .snd.snd-start.on,.nt .snd.snd-end.on{color:var(--accent)}
+.nt .snd.snd-end-clear{color:#e06c75;font-size:14px}
+.nt .rate-pick{min-width:90px}
 .nt .cur{background:rgba(97,175,239,.22);border-radius:3px}
 .nt .lvl{padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit;font:inherit}
 .nt.has-player{padding-bottom:64px}
@@ -355,10 +411,20 @@ const Notes = () => {
   // Các đoạn WAV (cache trên server) được ghép thành một file, phát bằng một trình phát có thanh tua.
   const [tts, setTts] = useState(null); // { noteId, busy } khi đang tải để đọc
   const [player, setPlayer] = useState(null); // { noteId, duration, cur, playing } khi có trình phát
-  const ttsRef = useRef({ id: 0, audio: null, url: null, marks: null, ends: null, loop: null });
+  const ttsRef = useRef({ id: 0, audio: null, url: null, marks: null, ends: null, autoMarks: null, autoEnds: null, level: null, loop: null });
   const [level, setLevel] = useState(loadLevel);
   const levelRef = useRef(level);
+  const [rate, setRate] = useState(loadRate);
+  const rateRef = useRef(rate);
+  rateRef.current = rate;
   levelRef.current = level;
+
+  const changeRate = (v) => {
+    setRate(v);
+    saveRate(v);
+    const a = ttsRef.current.audio;
+    if (a) a.playbackRate = Number(v) || 1;
+  };
 
   const changeLevel = (lv) => {
     setLevel(lv);
@@ -368,6 +434,7 @@ const Notes = () => {
   // Lặp lại một câu: phát từ đầu câu đến cuối câu, nghỉ LOOP_GAP ms rồi phát lại, đến khi dừng
   const [loopIdx, setLoopIdx] = useState(-1); // chỉ số câu đầu của đoạn đang lặp (trong danh sách flatSentences), -1 là không lặp
   const [loopLast, setLoopLast] = useState(-1); // chỉ số câu cuối của đoạn đang lặp
+  const [showTools, setShowTools] = useState(loadShowTools);
   const clearLoop = () => {
     const r = ttsRef.current;
     if (r.loop) {
@@ -378,7 +445,7 @@ const Notes = () => {
     setLoopIdx(-1);
     setLoopLast(-1);
   };
-  const startLoop = (idx, lastIdx = idx) => {
+  const startLoop = (idx, lastIdx = idx, once = false) => {
     clearLoop();
     const r = ttsRef.current;
     const a = r.audio;
@@ -386,10 +453,12 @@ const Notes = () => {
     const start = r.marks[idx];
     const rawEnd = (r.ends && r.ends[lastIdx]) || r.marks[lastIdx + 1] || a.duration || start + 3;
     const end = Math.min(rawEnd + 0.1, isFinite(a.duration) && a.duration ? a.duration : rawEnd + 0.1); // +0.1s để không cụt đuôi câu
-    const loop = { idx, last: lastIdx, start, end, wait: false, timer: null, to: null };
+    const loop = { idx, last: lastIdx, start, end, once, wait: false, timer: null, to: null };
     r.loop = loop;
-    setLoopIdx(idx);
-    setLoopLast(lastIdx);
+    if (!once) {
+      setLoopIdx(idx);
+      setLoopLast(lastIdx);
+    }
     a.currentTime = start;
     playSafe(a);
     loop.timer = setInterval(() => {
@@ -397,6 +466,11 @@ const Notes = () => {
       if (!au || ttsRef.current.loop !== loop) return clearLoop();
       if (loop.wait || (au.paused && !au.ended)) return;
       if (au.currentTime >= loop.end - 0.02 || au.ended) {
+        if (loop.once) {
+          clearLoop();
+          au.pause();
+          return;
+        }
         au.pause();
         loop.wait = true;
         loop.to = setTimeout(() => {
@@ -507,9 +581,16 @@ const Notes = () => {
       if (mine !== ttsRef.current.id) return;
       const url = URL.createObjectURL(wav.blob);
       const audio = new Audio(url);
+      audio.playbackRate = Number(rateRef.current) || 1; // giữ cao độ nhờ playbackRate
       ttsRef.current.audio = audio;
       ttsRef.current.url = url;
+      ttsRef.current.level = lv;
       const mk = sentences ? computeMarks(sentences, wav.pauses, wav.duration) : null; // chỉ khi đọc cả ghi chú
+      if (mk) {
+        ttsRef.current.autoMarks = mk.marks.slice();
+        ttsRef.current.autoEnds = mk.ends.slice();
+        applySentenceOverrides(noteId, lv, sentences, mk.marks, mk.ends, wav.duration);
+      }
       ttsRef.current.marks = mk ? mk.marks : null;
       ttsRef.current.ends = mk ? mk.ends : null;
       audio.onloadedmetadata = () => {
@@ -523,7 +604,7 @@ const Notes = () => {
       setPlayer({ noteId, duration: 0, cur: 0, playing: false });
       if (loopAt && ttsRef.current.marks && loopAt.from < ttsRef.current.marks.length) {
         if (audio.readyState < 1) await new Promise((res) => audio.addEventListener("loadedmetadata", res, { once: true }));
-        startLoop(loopAt.from, loopAt.to); // đọc xong thì lặp luôn đoạn được chọn
+        startLoop(loopAt.from, loopAt.to, !!loopAt.once); // đọc xong thì lặp (hoặc chỉ phát một lần) đoạn được chọn
       } else await audio.play();
     } catch (e) {
       if (mine === ttsRef.current.id) {
@@ -600,6 +681,24 @@ const Notes = () => {
     speakTexts(note.id, speakers ? dialogueChunks(content, 3000) : chunkText(content, 3000), speakers, flatSentences(note.content, speakers), { from: idx, to: idx });
   };
 
+  const playLine = (note, line) => {
+    const speakers = detectSpeakers(note.content);
+    const rg = lineRanges(note.content, speakers).get(line);
+    if (!rg) return;
+    const r = ttsRef.current;
+    if (r.loop && r.loop.once && r.loop.idx === rg.from && r.loop.last === rg.to && player && player.noteId === note.id) {
+      clearLoop(); // bấm lại khi đang đọc dòng này: dừng
+      r.audio && r.audio.pause();
+      return;
+    }
+    if (player && player.noteId === note.id && r.audio && r.marks) {
+      startLoop(rg.from, rg.to, true);
+      return;
+    }
+    const content = (note.content || "").trim();
+    speakTexts(note.id, speakers ? dialogueChunks(content, 3000) : chunkText(content, 3000), speakers, flatSentences(note.content, speakers), { from: rg.from, to: rg.to, once: true });
+  };
+
   // Bấm nút lặp ở một dòng: lặp cả dòng (từ câu đầu đến câu cuối của dòng)
   const repeatLine = (note, line) => {
     const speakers = detectSpeakers(note.content);
@@ -617,6 +716,76 @@ const Notes = () => {
     }
     const content = (note.content || "").trim();
     speakTexts(note.id, speakers ? dialogueChunks(content, 3000) : chunkText(content, 3000), speakers, flatSentences(note.content, speakers), rg);
+  };
+
+  // Lưu một mốc đã chỉnh (start hoặc end) của câu x trong ghi chú
+  const saveSentenceOverride = (noteId, lv, x, patch) => {
+    const all = loadEnds();
+    const ek = epKey(noteId, lv);
+    all[ek] = all[ek] || {};
+    const key = x.line + "-" + x.part;
+    all[ek][key] = { ...(all[ek][key] && all[ek][key].text === x.text ? all[ek][key] : {}), ...patch, text: x.text };
+    saveEnds(all);
+  };
+  const restartLoopIfCovers = (n) => {
+    const r = ttsRef.current;
+    if (r.loop && n >= r.loop.idx && n <= r.loop.last) startLoop(r.loop.idx, r.loop.last);
+  };
+  // Đặt đầu câu n là vị trí đang nghe (phải trước cuối câu và sau đầu câu trước)
+  const setSentenceStart = (note, n, x) => {
+    const r = ttsRef.current;
+    const a = r.audio;
+    if (!x) return;
+    if (!a || !r.marks || !r.ends || !player || player.noteId !== note.id) {
+      setSync({ busy: false, text: "Bấm 🔊 Đọc ở ghi chú này trước, rồi đặt đầu/cuối câu tại vị trí đang nghe", err: true });
+      return;
+    }
+    const start = a.currentTime;
+    if (start >= r.ends[n] - 0.1 || (n > 0 && start <= r.marks[n - 1] + 0.1)) {
+      setSync({ busy: false, text: "Đầu câu phải nằm trong câu này, sau câu trước", err: true });
+      return;
+    }
+    saveSentenceOverride(note.id, r.level, x, { start });
+    r.marks[n] = start;
+    if (n > 0 && r.ends[n - 1] > start - 0.02) r.ends[n - 1] = Math.max(start - 0.02, r.marks[n - 1] + 0.05);
+    restartLoopIfCovers(n);
+    setPlayer((p) => p && { ...p });
+  };
+  // Đặt cuối câu n là vị trí đang nghe (phải sau đầu câu)
+  const setSentenceEnd = (note, n, x) => {
+    const r = ttsRef.current;
+    const a = r.audio;
+    if (!x) return;
+    if (!a || !r.marks || !r.ends || !player || player.noteId !== note.id) {
+      setSync({ busy: false, text: "Bấm 🔊 Đọc ở ghi chú này trước, rồi đặt đầu/cuối câu tại vị trí đang nghe", err: true });
+      return;
+    }
+    const end = Math.min(a.currentTime, isFinite(a.duration) && a.duration ? a.duration : a.currentTime);
+    if (end <= r.marks[n] + 0.1) {
+      setSync({ busy: false, text: "Vị trí đang nghe phải nằm sau đầu câu này", err: true });
+      return;
+    }
+    saveSentenceOverride(note.id, r.level, x, { end });
+    r.ends[n] = end;
+    restartLoopIfCovers(n);
+    setPlayer((p) => p && { ...p });
+  };
+  // Bỏ mọi chỉnh của câu n, rồi dựng lại mốc từ mốc tự động + các chỉnh còn lại
+  const clearSentenceOverride = (note, n, x, sentences) => {
+    const r = ttsRef.current;
+    const all = loadEnds();
+    const ek = epKey(note.id, r.level);
+    if (all[ek]) {
+      delete all[ek][x.line + "-" + x.part];
+      saveEnds(all);
+    }
+    if (r.autoMarks && r.autoEnds && r.audio) {
+      r.marks = r.autoMarks.slice();
+      r.ends = r.autoEnds.slice();
+      applySentenceOverrides(note.id, r.level, sentences, r.marks, r.ends, isFinite(r.audio.duration) ? r.audio.duration : r.ends[r.ends.length - 1]);
+    }
+    restartLoopIfCovers(n);
+    setPlayer((p) => p && { ...p });
   };
 
   // Cuộn câu đang đọc vào vùng nhìn thấy khi chuyển câu
@@ -667,10 +836,19 @@ const Notes = () => {
     setPlayer((p) => p && { ...p, cur: t });
   };
 
+  const toggleTools = () => {
+    const nv = !showTools;
+    setShowTools(nv);
+    try {
+      localStorage.setItem(SHOW_TOOLS_KEY, nv ? "1" : "0");
+    } catch (e) {}
+  };
+
   const speakButton = (note) => {
     const loading = tts && tts.noteId === note.id;
     const active = loading || (player && player.noteId === note.id);
     return (
+      <>
       <button
         type="button"
         className="btn sm"
@@ -679,6 +857,15 @@ const Notes = () => {
       >
         {loading ? "Đang tải…" : active ? "■ Dừng" : "🔊 Đọc"}
       </button>
+      <button
+        type="button"
+        className={"btn sm" + (showTools ? " on" : "")}
+        onClick={toggleTools}
+        title={showTools ? "Ẩn các nút chỉnh câu" : "Hiện các nút chỉnh câu"}
+      >
+        {showTools ? "Ẩn chỉnh" : "Chỉnh câu"}
+      </button>
+      </>
     );
   };
 
@@ -780,7 +967,14 @@ const Notes = () => {
     // câu đang đọc (chỉ khi đọc cả ghi chú này): tô sáng
     const marks = player && player.noteId === note.id ? ttsRef.current.marks : null;
     const hi = marks ? sentenceAt(marks, player.cur) : -1;
-    const idxOf = marks ? new Map(flatSentences(note.content, speakers).map((x, n) => [x.line + "-" + x.part, n])) : null;
+    const flat = flatSentences(note.content, speakers);
+    const idxOf = new Map(flat.map((x, n) => [x.line + "-" + x.part, n]));
+    const shownLv = ttsRef.current.level || level;
+    const savedEnds = loadEnds()[epKey(note.id, shownLv)] || {};
+    const overridden = (x) => {
+      const v = savedEnds[x.line + "-" + x.part];
+      return !!v && v.text === x.text;
+    };
     const ranges = lineRanges(note.content, speakers);
     const cmpLines = String(note.compare || "").split("\n");
     return (
@@ -828,6 +1022,62 @@ const Notes = () => {
                     <path d="M21 13v1a4 4 0 0 1-4 4H3" />
                   </svg>
                 </button>
+                {showTools && idxOf && (() => {
+                  const n = idxOf.get(i + "-" + k);
+                  const x = flat[n];
+                  const edited = overridden(x);
+                  const v = edited ? savedEnds[x.line + "-" + x.part] : {};
+                  const btn = (cls, title, onClick, icon) => (
+                    <button
+                      type="button"
+                      className={cls}
+                      title={title}
+                      aria-label={title}
+                      onMouseDown={stopAll}
+                      onMouseUp={stopAll}
+                      onDoubleClick={stopAll}
+                      onTouchStart={stopAll}
+                      onTouchEnd={stopAll}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onClick();
+                      }}
+                    >
+                      {icon}
+                    </button>
+                  );
+                  const svgProps = { width: 14, height: 14, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true" };
+                  return (
+                    <>
+                      {btn(
+                        "snd snd-start" + (Number.isFinite(v.start) ? " on" : ""),
+                        "Đặt đầu câu tại vị trí đang nghe",
+                        () => setSentenceStart(note, n, x),
+                        <svg {...svgProps}>
+                          <path d="M4 5v14" />
+                          <path d="M8 12h12" />
+                          <path d="m14 6-6 6 6 6" />
+                        </svg>
+                      )}
+                      {btn(
+                        "snd snd-end" + (Number.isFinite(v.end) ? " on" : ""),
+                        "Đặt cuối câu tại vị trí đang nghe",
+                        () => setSentenceEnd(note, n, x),
+                        <svg {...svgProps}>
+                          <path d="M4 12h10" />
+                          <path d="m10 6 6 6-6 6" />
+                          <path d="M20 5v14" />
+                        </svg>
+                      )}
+                      {edited && btn(
+                        "snd snd-end-clear",
+                        "Bỏ chỉnh câu này",
+                        () => clearSentenceOverride(note, n, x, flat),
+                        "×"
+                      )}
+                    </>
+                  );
+                })()}
               </React.Fragment>
             );
           })}
@@ -852,6 +1102,27 @@ const Notes = () => {
                 <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
                 <path d="m7 22-4-4 4-4" />
                 <path d="M21 13v1a4 4 0 0 1-4 4H3" />
+              </svg>
+            </button>
+          )}
+          {rg && (
+            <button
+              type="button"
+              className="snd snd-line"
+              title="Đọc cả dòng này"
+              aria-label="Đọc cả dòng này"
+              onMouseDown={stopAll}
+              onMouseUp={stopAll}
+              onDoubleClick={stopAll}
+              onTouchStart={stopAll}
+              onTouchEnd={stopAll}
+              onClick={(e) => {
+                e.stopPropagation();
+                playLine(note, i);
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M7 4.5v15l12-7.5z" fill="currentColor" />
               </svg>
             </button>
           )}
@@ -1049,6 +1320,14 @@ const Notes = () => {
           <span className="muted">
             {fmtClock(player.cur)} / {fmtClock(player.duration)}
           </span>
+          <Select
+            className="rate-pick"
+            dropUp
+            value={rate}
+            onChange={changeRate}
+            title="Tốc độ phát"
+            options={RATES.map((r) => ({ value: r, label: `${r}×` }))}
+          />
           <button type="button" className="btn" onClick={stopSpeak}>
             ■
           </button>
