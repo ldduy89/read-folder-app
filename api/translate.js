@@ -694,6 +694,7 @@ module.exports = (app) => {
     title: escCell(n.title),
     content: escCell(n.content),
     compare: escCell(n.compare || ""),
+    pos: Number.isFinite(Number(n.pos)) ? Number(n.pos) : 0,
     updatedAt: n.updatedAt || Date.now(),
     createdAt: n.createdAt || n.updatedAt || Date.now()
   });
@@ -703,7 +704,7 @@ module.exports = (app) => {
     const title = unescCell(r.title).trim();
     let updatedAt = typeof r.updatedAt === "number" ? r.updatedAt : Date.parse(r.updatedAt) || 0;
     const createdAt = typeof r.createdAt === "number" ? r.createdAt : Date.parse(r.createdAt) || updatedAt;
-    return { id, title: title || "(không tiêu đề)", content: unescCell(r.content), compare: unescCell(r.compare), updatedAt, createdAt };
+    return { id, title: title || "(không tiêu đề)", content: unescCell(r.content), compare: unescCell(r.compare), pos: Number(r.pos) || 0, updatedAt, createdAt };
   };
   const noteCfg = () => {
     const cfg = syncCfg();
@@ -714,7 +715,8 @@ module.exports = (app) => {
   app.post("/notes-upsert", guard, json, safe(async (req) => {
     const n = req.body && req.body.note;
     if (!n || typeof n.id !== "string" || !n.id || typeof n.title !== "string") return { ok: false, error: "Ghi chú không hợp lệ." };
-    pruneTts(n.id, n.content); // sửa: chỉ xoá audio của đoạn không còn trong nội dung
+    // Chỉ xoá audio khi nội dung đổi (đổi thứ tự / sửa đối chiếu thì giữ nguyên audio đã cache)
+    if (req.body.contentChanged !== false) pruneTts(n.id, n.content);
     await syncCall(noteCfg(), { action: "note-upsert", note: noteRow(n) });
     return { ok: true };
   }));
@@ -946,11 +948,27 @@ module.exports = (app) => {
   };
 
   // Các hash hợp lệ của nội dung: đoạn đọc cả ghi chú và từng câu (cùng cách tách với client)
+  const dialogueChunksSrv = (content, max) => {
+    const out = [];
+    let cur = "";
+    for (const line of String(content || "").split("\n")) {
+      if (!line.trim()) continue;
+      if (cur && (cur + "\n" + line).length > max) {
+        out.push(cur);
+        cur = "";
+      }
+      cur = cur ? cur + "\n" + line : line;
+    }
+    if (cur) out.push(cur);
+    return out;
+  };
   const validTtsHashes = (content) => {
     const h = (t) => crypto.createHash("sha1").update(t).digest("hex").slice(0, 10);
     const text = String(content || "");
     const keep = new Set();
     for (const c of chunkTextSrv(text.trim(), 3000)) keep.add(h(c.slice(0, 4000)));
+    // Hội thoại 2 người được đọc theo khối dòng nguyên vẹn (giống phía trình duyệt), giữ luôn hash của các khối này
+    for (const c of dialogueChunksSrv(text.trim(), 3000)) keep.add(h(c.trim().slice(0, 4000)));
     for (const line of text.split("\n")) {
       for (const part of splitSentencesSrv(line)) {
         const core = part.trim();

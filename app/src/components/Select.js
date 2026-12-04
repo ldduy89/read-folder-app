@@ -10,6 +10,7 @@ const CSS = `
 .sel-input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:inherit;font:inherit;padding:0}
 .sel-icon{flex-shrink:0;color:var(--muted,#9aa0a6)}
 .sel-pop{position:absolute;top:calc(100% + 6px);left:0;right:0;z-index:60;background:#2d313a;border:1px solid var(--line,#3e4451);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.35);overflow:hidden}
+.sel.up .sel-pop{top:auto;bottom:calc(100% + 6px)}
 .sel-list{max-height:320px;overflow-y:auto;padding:6px 0}
 .sel-opt{padding:10px 16px;cursor:pointer;color:#e6e6e6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sel-opt:hover,.sel-opt.hi{background:#353b47}
@@ -37,7 +38,7 @@ const SearchIcon = () => (
   </svg>
 );
 
-export default function Select({ value, options, onChange, title, searchable, className = "" }) {
+export default function Select({ value, options, onChange, title, searchable, className = "", dropUp = false }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [hi, setHi] = useState(0);
@@ -94,7 +95,7 @@ export default function Select({ value, options, onChange, title, searchable, cl
   };
 
   return (
-    <div className={"sel" + (open ? " open" : "") + (className ? " " + className : "")} ref={rootRef}>
+    <div className={"sel" + (open ? " open" : "") + (dropUp ? " up" : "") + (className ? " " + className : "")} ref={rootRef}>
       <style>{CSS}</style>
       {canSearch ? (
         <div className="sel-box" onClick={() => { if (!open) openIt(); inputRef.current && inputRef.current.focus(); }}>

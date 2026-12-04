@@ -181,7 +181,21 @@ const sentenceAt = (marks, t) => {
   return i;
 };
 
-const sortNotes = (list) => [...list].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+// Thứ tự do người dùng sắp xếp (trường pos). Ghi chú chưa có pos được gán theo ngày cập nhật (mới trước).
+const sortNotes = (list) => {
+  let base = list;
+  if (list.some((n) => typeof n.pos !== "number")) {
+    const used = list.filter((n) => typeof n.pos === "number").map((n) => n.pos);
+    let next = used.length ? Math.max(...used) + 1 : 0;
+    const byDate = [...list].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const pos = new Map();
+    byDate.forEach((n) => {
+      if (typeof n.pos !== "number") pos.set(n.id, next++);
+    });
+    base = list.map((n) => (typeof n.pos === "number" ? n : { ...n, pos: pos.get(n.id) }));
+  }
+  return [...base].sort((a, b) => a.pos - b.pos);
+};
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 // Tách dòng thành các câu, mỗi câu kết thúc bằng . ! ? … (giữ khoảng trắng đầu câu)
 // Chỉ tách khi dấu kết thúc câu đứng sau nó là khoảng trắng hoặc cuối dòng (không tách React.js, Node.js, v1.2...)
@@ -221,7 +235,14 @@ const CSS = `
 .nt .body{display:flex;flex-direction:column;flex:1;min-height:0;width:100%;max-width:1200px;margin:0 auto}
 .nt .split{display:flex;flex:1;min-height:0}
 .nt .list{width:300px;flex-shrink:0;border-right:1px solid var(--line);overflow-y:auto}
-.nt .item{padding:10px 14px;border-bottom:1px solid var(--line);cursor:pointer}
+.nt .item{padding:10px 14px 10px 6px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;align-items:center;gap:6px}
+.nt .item{transition:transform .18s ease}
+.nt .item.noanim{transition:none}
+.nt .item.dragging{opacity:.5}
+.nt .ibody{flex:1;min-width:0}
+.nt .pcol{display:flex;align-items:center;gap:2px;flex-shrink:0}
+.nt .pnum{width:22px;text-align:right;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.nt .grip{color:var(--muted);cursor:grab;padding:0 2px;font-size:12px;letter-spacing:-2px;user-select:none}
 .nt .item:hover{background:var(--hover)}
 .nt .item.on{background:var(--sel)}
 .nt .item b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -272,6 +293,24 @@ const CSS = `
 const Notes = () => {
   const apiBase = apiBaseOf();
   const [notes, setNotes] = useState(() => sortNotes(loadNotes()));
+  // Kéo thả: from = vị trí gốc, over = vị trí đang trỏ tới, h = chiều cao một dòng
+  const [drag, setDrag] = useState(null);
+  const [noAnim, setNoAnim] = useState(false);
+  const listRef = useRef(null);
+  // Dịch chuyển của từng dòng khi đang kéo, để chừa chỗ cho dòng đang kéo
+  const dragShift = (j) => {
+    if (!drag || drag.over == null || drag.over === drag.from) return 0;
+    const { from, over, h } = drag;
+    if (j === from) return (over - from) * h;
+    if (from < over && j > from && j <= over) return -h;
+    if (from > over && j >= over && j < from) return h;
+    return 0;
+  };
+  const endDrag = () => {
+    setDrag(null);
+    setNoAnim(true);
+    setTimeout(() => setNoAnim(false), 0);
+  };
   const [view, setView] = useState(loadView);
   const [selId, setSelId] = useState(null);
   const [modal, setModal] = useState(null); // null | { id?, title, content, err } — hộp thoại (chế độ danh sách)
@@ -668,13 +707,15 @@ const Notes = () => {
     const now = Date.now();
     const existing = draft.id ? notes.find((n) => n.id === draft.id) : null;
     const compare = draft.compare || "";
+    const topPos = notes.length ? Math.min(...notes.map((n) => n.pos)) - 1 : 0;
     const note = existing
       ? { ...existing, title, content: draft.content, compare, updatedAt: now, createdAt: createdOf(existing) }
-      : { id: newId(), title, content: draft.content, compare, updatedAt: now, createdAt: now };
+      : { id: newId(), title, content: draft.content, compare, updatedAt: now, createdAt: now, pos: topPos };
     commit(existing ? notes.map((n) => (n.id === note.id ? note : n)) : [note, ...notes]);
     setSelId(note.id);
     setSync({ busy: true, text: "Đang lưu…", err: false });
-    call("/notes-upsert", { note }).then((r) => report(r, "Đã đồng bộ lên Sheet ✓"));
+    const contentChanged = !existing || existing.content !== draft.content; // chỉ nội dung đổi mới làm audio cũ mất hiệu lực
+    call("/notes-upsert", { note, contentChanged }).then((r) => report(r, "Đã đồng bộ lên Sheet ✓"));
     return "";
   };
 
@@ -707,6 +748,25 @@ const Notes = () => {
     setNotes(sortNotes(loadNotes()));
     const s2 = syncSummary(w, n);
     setSync({ busy: false, text: s2.text, err: s2.err });
+  };
+
+  // Đổi vị trí: đưa ghi chú ở vị trí from sang vị trí to, rồi đồng bộ các ghi chú đã đổi chỗ
+  const reorder = (from, to) => {
+    if (from === to || from < 0 || to < 0 || from >= notes.length || to >= notes.length) return;
+    const arr = [...notes];
+    const [moved] = arr.splice(from, 1);
+    arr.splice(to, 0, moved);
+    const now = Date.now();
+    const next = arr.map((n, k) => (n.pos === k ? n : { ...n, pos: k, updatedAt: now }));
+    const changed = next.filter((n) => n.pos !== notes.find((o) => o.id === n.id).pos);
+    commit(next);
+    if (!changed.length) return;
+    setSync({ busy: true, text: "Đang lưu thứ tự…", err: false });
+    // Đổi thứ tự không đổi nội dung nên không xoá audio đã cache
+    Promise.all(changed.map((note) => call("/notes-upsert", { note, contentChanged: false }))).then((rs) => {
+      const bad = rs.find((r) => !r.ok);
+      report(bad || { ok: true }, "Đã đồng bộ thứ tự ✓");
+    });
   };
 
   const openEdit = (note) => setModal({ id: note.id, title: note.title, content: note.content || "", compare: note.compare || "", err: "" });
@@ -897,12 +957,47 @@ const Notes = () => {
         </div>
       ) : (
         <div className="split">
-          <div className="list">
+          <div
+            className="list"
+            ref={listRef}
+            onDragOver={(e) => {
+              // Tính vị trí đích theo toạ độ con trỏ trên danh sách (không theo dòng đang bị trượt),
+              // nên dòng không bị nhấp nháy khi chính nó đổi chỗ
+              e.preventDefault();
+              const el = listRef.current;
+              if (!el || !drag) return;
+              const r = el.getBoundingClientRect();
+              const idx = Math.min(notes.length - 1, Math.max(0, Math.floor((e.clientY - r.top + el.scrollTop) / drag.h)));
+              if (idx !== drag.over) setDrag({ ...drag, over: idx });
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              if (drag) reorder(drag.from, drag.over);
+              endDrag();
+            }}
+          >
             {notes.length === 0 && <div className="empty">Chưa có ghi chú. Bấm “+ Thêm” để tạo.</div>}
-            {notes.map((n) => (
-              <div key={n.id} className={"item" + (current && current.id === n.id ? " on" : "")} onClick={() => { leaveNote(n.id); setSelId(n.id); }}>
-                <b>{n.title}</b>
-                <small>{fmtDate(createdOf(n))}</small>
+            {notes.map((n, i) => (
+              <div
+                key={n.id}
+                className={"item" + (current && current.id === n.id ? " on" : "") + (drag && drag.from === i ? " dragging" : "") + (noAnim ? " noanim" : "")}
+                style={{ transform: `translateY(${dragShift(i)}px)` }}
+                draggable
+                onDragStart={(e) => {
+                  setDrag({ from: i, over: i, h: e.currentTarget.getBoundingClientRect().height });
+                  e.dataTransfer.effectAllowed = "move";
+                  e.dataTransfer.setData("text/plain", n.id);
+                }}
+                onDragEnd={() => setDrag(null)}
+                onClick={() => { leaveNote(n.id); setSelId(n.id); }}
+              >
+                <div className="pcol" style={{ display: "flex", alignItems: "center", flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                  <span className="grip" title="Kéo để đổi vị trí" aria-hidden="true" style={{ color: "#9aa0a6", fontSize: 12, cursor: "grab" }}>⋮⋮</span>
+                </div>
+                <div className="ibody">
+                  <b>{n.title}</b>
+                  <small>{fmtDate(createdOf(n))}</small>
+                </div>
               </div>
             ))}
           </div>
