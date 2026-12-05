@@ -10,6 +10,7 @@
   "license": "ISC",
   "dependencies": {
     "ass-to-srt": "^1.2.1",
+    "cheerio": "^1.2.0",
     "cors": "^2.8.5",
     "dev-null": "^0.1.1",
     "express": "^4.18.1",

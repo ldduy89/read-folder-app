@@ -850,6 +850,85 @@ app.post("/chapters/*", express.json({ limit: "1mb" }), (req, res) => {
   }
 });
 
+// ---- Thêm sub cho video: dán text dạng "[00:00:02] >> câu thoại", nối các dòng thuộc cùng một câu rồi lưu thành file .srt cạnh video ----
+// File lưu là "<tên video>_<name>.srt" nên tự hiện thành một track sub tên <name> (xem listSubtitlesOutside). Lưu lại cùng name thì ghi đè.
+const SUB_NAME_BAD = /[\\/:*?"<>|\u0000-\u001f]/g;
+const cleanSubName = (raw) =>
+  String(raw || "")
+    .replace(SUB_NAME_BAD, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+/, "")
+    .trim()
+    .slice(0, 40)
+    .trim();
+const TS_LINE = /^\s*\[?\s*(\d{1,2}(?::\d{2}){1,2})(?:[.,](\d{1,3}))?\s*\]?\s*(.*)$/;
+const tsToMs = (ts, frac) => {
+  const p = ts.split(":").map(Number);
+  const sec = p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : p[0] * 60 + p[1];
+  return sec * 1000 + (frac ? Math.round(Number("0." + frac) * 1000) : 0);
+};
+const SUB_MERGE_MAX_MS = 20000; // một câu nối tối đa 20 giây / 300 ký tự
+const SUB_MERGE_MAX_CHARS = 300;
+const SUB_CUE_MAX_MS = 12000; // một câu hiện tối đa 12 giây (nếu dòng kế tiếp cách quá xa)
+const parseTranscriptCues = (text) => {
+  const lines = [];
+  for (const raw of String(text || "").replace(/\r/g, "").split("\n")) {
+    const m = TS_LINE.exec(raw);
+    if (!m) {
+      // dòng không có mốc thời gian: coi là phần tiếp theo của dòng trước
+      const t = raw.trim();
+      if (t && lines.length) lines[lines.length - 1].text += " " + t;
+      continue;
+    }
+    let t = m[3].trim();
+    const speaker = /^>>/.test(t); // ">>" = đổi người nói, luôn bắt đầu câu mới
+    t = t.replace(/^(?:>>\s*)+/, "").trim();
+    if (t) lines.push({ start: tsToMs(m[1], m[2]), text: t, speaker });
+  }
+  // Nối các dòng thuộc cùng một câu: dòng chưa kết thúc bằng . ! ? thì nối với dòng kế (trừ khi dòng kế là người nói mới)
+  const out = [];
+  let cur = null;
+  for (const l of lines) {
+    if (cur && !cur.done && !endsSentence(cur.text) && !l.speaker && l.start - cur.start <= SUB_MERGE_MAX_MS && cur.text.length + l.text.length < SUB_MERGE_MAX_CHARS) {
+      cur.text += " " + l.text;
+    } else {
+      if (cur) out.push(cur);
+      cur = { start: l.start, text: l.text };
+    }
+  }
+  if (cur) out.push(cur);
+  // Giờ kết thúc = lúc câu kế tiếp bắt đầu (tối đa 12 giây); câu cuối: theo độ dài chữ
+  out.forEach((c, i) => {
+    const next = out[i + 1];
+    let end = next ? Math.min(next.start, c.start + SUB_CUE_MAX_MS) : c.start + Math.min(8000, Math.max(2500, c.text.length * 70));
+    if (end - c.start < 500) end = c.start + 1500;
+    c.end = end;
+  });
+  return out;
+};
+const srtStamp = (ms) => vttTime(ms).replace(".", ",");
+const cuesToSrt = (cues) => cues.map((c, i) => `${i + 1}\n${srtStamp(c.start)} --> ${srtStamp(c.end)}\n${c.text}\n`).join("\n");
+
+app.post("/subs/*", express.json({ limit: "5mb" }), (req, res) => {
+  try {
+    const segs = safeSegs(req.params[0]);
+    if (!segs.length || !videoExists(segs)) return res.status(404).json({ ok: false, error: "Không tìm thấy video." });
+    const name = cleanSubName(req.body && req.body.name);
+    if (!name) return res.status(400).json({ ok: false, error: "Hãy nhập tên cho sub." });
+    const cues = parseTranscriptCues(req.body && req.body.text);
+    if (!cues.length) return res.status(400).json({ ok: false, error: "Không đọc được dòng nào. Mỗi dòng cần dạng [00:00:02] nội dung." });
+    const dir = resolveFolder(segs.slice(0, -1));
+    const stem = segs[segs.length - 1].replace(/\.[^.]+$/, "");
+    const fileName = `${stem}_${name}.srt`;
+    fs.writeFileSync(path.join(dir, fileName), cuesToSrt(cues), "utf8");
+    res.json({ ok: true, name, cues: cues.length, file: fileName });
+  } catch (error) {
+    console.log("subs save error:", error.message);
+    res.status(500).json({ ok: false, error: "Không lưu được sub: " + error.message });
+  }
+});
+
 app.get("*", function (req, res, next) {
   if (req.method !== "GET") return next();
   res.sendFile(require("path").join(APP_BUILD, "index.html"), function (err) {

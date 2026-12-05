@@ -22,6 +22,7 @@ import {
 } from "./assLayer";
 import { getWords, WORDS_EVENT, WORDS_KEY } from "./translateLib";
 import TranslatePopup from "./translatePopup";
+import AddSubtitle from "./addSubtitle";
 import BarButton from "./components/BarButton";
 import MenuPanel from "./components/MenuPanel";
 import TrackButton from "./components/TrackButton";
@@ -2707,6 +2708,7 @@ const Home = (props) => {
                     </b>
                   );
                 })}
+                {type === "file" && <AddSubtitle apiBase={`http://${hostname}:80`} videoPath={pathViewFile} onSaved={() => getSubtitles()} />}
               </div>
               {isMouse && (
                 <div className="ml-auto flex flex-wrap justify-end gap-2 shrink-0 min-w-0 max-w-full compact:order-first compact:w-full compact:ml-0 compact:justify-start compact:gap-1.5">

@@ -120,6 +120,9 @@
 .inline-flex {
   display: inline-flex;
 }
+.table {
+  display: table;
+}
 .\[height\:calc\(var\(--width-bar\,50px\)\*1\.2\)\] {
   height: calc(var(--width-bar,50px) * 1.2);
 }
