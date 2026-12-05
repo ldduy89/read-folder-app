@@ -3,7 +3,7 @@
 // Server: GET {apiBase}/translate?text=&target=  và  GET {apiBase}/tts?text=&lang=  (api/translate.js)
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { hitGroup } from "./assLayer";
-import { apiGet, copyText, createSpeaker, getTarget, getWords, googleDirect, isSingleWordText, setWords, syncOps, wordId } from "./translateLib";
+import { apiGet, copyText, createSpeaker, fetchIpa, getTarget, isEnglishWord, getWords, googleDirect, isSingleWordText, setWords, syncOps, wordId } from "./translateLib";
 
 // Mỗi từ loại một dòng: { label: "Tính từ", words: ["hoàn toàn", ...] }, tối đa 3 nghĩa phổ biến nhất
 const dictLines = (dict) =>
@@ -55,6 +55,7 @@ const C = {
   spk: { border: 0, background: "none", cursor: "pointer", color: "#5f6368", fontSize: 16, lineHeight: 1, padding: "2px 4px", marginRight: 6, borderRadius: 4, verticalAlign: "middle" },
   src: { padding: "8px 12px", maxHeight: 100, overflow: "auto", whiteSpace: "pre-wrap", wordBreak: "break-word", background: "#fafafa", color: "#5f6368", borderBottom: "1px solid #eee", fontSize: 13 },
   out: { padding: "10px 12px", maxHeight: 260, overflow: "auto", whiteSpace: "pre-wrap", wordBreak: "break-word" },
+  ipa: { padding: "4px 12px 6px", display: "flex", flexWrap: "wrap", alignItems: "center", background: "#fafafa", color: "#5f6368", borderBottom: "1px solid #eee", fontSize: 13, wordBreak: "break-word" },
   dict: { padding: "6px 12px 8px", borderTop: "1px solid #eee", maxHeight: 200, overflow: "auto" }
 };
 
@@ -78,17 +79,22 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
   if (!speakerRef.current) speakerRef.current = createSpeaker(apiBase);
   const speaker = speakerRef.current;
   const [retry, setRetry] = useState(0);
+  const [savedIpa, setSavedIpa] = useState(null); // phiên âm của từ đã lưu (lấy riêng vì không gọi /translate)
 
   // Dịch
   useEffect(() => {
     let alive = true;
     setRes(null);
+    setSavedIpa(null);
     const key = target + "|" + text;
     // Từ / cụm đã lưu: lấy nghĩa trong danh sách đã lưu cho nhanh, không gọi server (chỉ khi cùng ngôn ngữ đích và có nghĩa)
     const sw = getWords().find((w) => w.id === wordId(text));
     if (sw && sw.meaning && (!sw.to || sw.to === target)) {
       setRes({ ok: true, text: sw.meaning, from: sw.from || "auto", to: sw.to || target, via: "saved", detail: sw.detail || "" });
       setSaved(true);
+      fetchIpa(apiBase, text).then((r) => {
+        if (alive && r && r.ok && (r.us || r.uk)) setSavedIpa({ us: r.us, uk: r.uk });
+      });
       return () => {
         alive = false;
       };
@@ -104,8 +110,15 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
         alive = false;
       };
     }
-    (isSingleWordText(text) ? googleDirect(text, target) : Promise.resolve(null))
+    // Từ đơn tiếng Anh đi thẳng server (một lần gọi trả cả nghĩa + phiên âm); từ đơn khác vẫn thử Google trực tiếp
+    (isSingleWordText(text) && !isEnglishWord(text) ? googleDirect(text, target) : Promise.resolve(null))
       .then((d) => d || apiGet(apiBase, `/translate?target=${encodeURIComponent(target)}&text=${encodeURIComponent(text.slice(0, 5000))}`))
+      // Từ đơn mà server không trả từ điển theo từ loại thì lấy thêm từ Google trực tiếp ở trình duyệt (chỉ phần từ loại)
+      .then((r) =>
+        r.ok && isSingleWordText(text) && !(r.dict && r.dict.pos && r.dict.pos.length)
+          ? googleDirect(text, target).then((g) => (g && g.dict && g.dict.pos.length ? { ...r, dict: g.dict } : r))
+          : r
+      )
       .then((r) => {
         if (r.ok) {
           if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
@@ -119,7 +132,7 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
     };
   }, [text, apiBase, retry]);
 
-  // Đặt vị trí: ưu tiên dưới từ, hết chỗ thì lên trên; luôn nằm trong màn hình
+  // Đặt vị trí: ưu tiên trên từ, hết chỗ thì xuống dưới; luôn nằm trong màn hình
   useLayoutEffect(() => {
     const card = cardRef.current;
     if (!card) return;
@@ -127,11 +140,11 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
     const h = card.offsetHeight || 80;
     const a = anchor || { x: window.innerWidth / 2 - w / 2, y: window.innerHeight / 3, top: window.innerHeight / 3 };
     const left = Math.min(Math.max(8, a.x), Math.max(8, window.innerWidth - w - 8));
-    let top = a.y + 8;
-    if (top + h + 8 > window.innerHeight) top = Math.max(8, a.top - h - 8);
+    let top = a.top - h - 8; // ưu tiên phía trên từ
+    if (top < 8) top = a.y + 8; // hết chỗ phía trên thì xuống dưới
     top = Math.min(Math.max(8, top), Math.max(8, window.innerHeight - h - 8));
     setPos((p) => (Math.abs(p.left - left) < 1 && Math.abs(p.top - top) < 1 ? p : { left, top }));
-  }, [res, anchor]);
+  }, [res, anchor, savedIpa]);
 
   // Mở bằng cách rê chuột lên từ đã lưu: chuột không còn ở trên đoạn đó cũng không ở trên cửa sổ trong AUTO_CLOSE_MS thì đóng.
   // Dùng :hover thay vì lắng nghe sự kiện để vẫn đúng khi sub đổi câu (đoạn bị xoá khỏi trang) mà chuột đứng yên.
@@ -173,6 +186,7 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
       setTimeout(() => setCopied(""), 1200);
     });
 
+  const ipa = res && res.ok ? res.ipa || (res.via === "saved" ? savedIpa : null) : null; // { us, uk } phiên âm từ đơn tiếng Anh, server trả kèm bản dịch
   const lines = res && res.ok ? (res.via === "saved" ? parseDetail(res.detail) : dictLines(res.dict)) : [];
   const detail = lines.map((l) => l.label + ": " + l.words.join(", ")).join("\n");
 
@@ -209,14 +223,30 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
         </span>
       </div>
       <div style={C.src}>
-        <button type="button" style={C.spk} title="Nghe văn bản gốc" onClick={() => speak(src, res && res.ok ? res.from : "en")}>
-          🔊
-        </button>
+        {!isEnglishWord(text) && (
+          <button type="button" style={C.spk} title="Nghe văn bản gốc" onClick={() => speak(src, res && res.ok ? res.from : "en")}>
+            🔊
+          </button>
+        )}
         <span>{src}</span>
         <button type="button" style={{ ...C.icon, marginLeft: 6 }} title="Sao chép văn bản gốc" onClick={() => copy(text, "src")}>
           {copied === "src" ? "✓" : "📋"}
         </button>
       </div>
+      {ipa && (
+        <div style={C.ipa}>
+          {[["uk", "UK", "en-GB"], ["us", "US", "en-US"]].map(([k, label, tl]) =>
+            ipa[k] ? (
+              <span key={k} style={{ marginRight: 14, whiteSpace: "nowrap" }}>
+                <button type="button" style={C.spk} title={`Nghe giọng ${label}`} onClick={() => speak(src, tl)}>
+                  🔊
+                </button>
+                {ipa[k]} - {label}
+              </span>
+            ) : null
+          )}
+        </div>
+      )}
       <div style={C.out}>
         {!res && <span style={{ color: "#80868b" }}>…</span>}
         {res && !res.ok && (
@@ -231,9 +261,6 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
         )}
         {res && res.ok && (
           <>
-            <button type="button" style={C.spk} title="Nghe bản dịch" onClick={() => speak(res.text, res.to)}>
-              🔊
-            </button>
             <span>{res.text}</span>
             <button type="button" style={{ ...C.icon, marginLeft: 6 }} title="Sao chép bản dịch" onClick={() => copy(detail ? res.text + "\n" + detail : res.text, "out")}>
               {copied === "out" ? "✓" : "📋"}

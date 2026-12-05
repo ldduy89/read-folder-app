@@ -38,6 +38,27 @@ export const wordId = (s) => s.trim().toLowerCase();
 
 // ---- Server (api/translate.js) ----
 export const apiGet = (apiBase, path) => fetch(apiBase + path).then((r) => r.json());
+// Chỉ từ đơn gồm chữ Latin (có thể có ' hoặc -) mới nhờ server dịch kèm phiên âm
+export const isEnglishWord = (t) => /^[A-Za-z][A-Za-z'’-]{0,29}$/.test(String(t || "").trim());
+
+// Phiên âm IPA { ok, us, uk } của từ đơn tiếng Anh (server /ipa). Cache theo từ; lỗi trả { ok: false }
+const ipaMemo = new Map();
+export const fetchIpa = (apiBase, text) => {
+  const t = String(text || "").trim();
+  if (!isEnglishWord(t)) return Promise.resolve({ ok: false });
+  const k = t.toLowerCase();
+  if (ipaMemo.has(k)) return Promise.resolve(ipaMemo.get(k));
+  return apiGet(apiBase, `/ipa?text=${encodeURIComponent(t)}`)
+    .then((r) => {
+      if (r && r.ok) {
+        if (ipaMemo.size >= 150) ipaMemo.delete(ipaMemo.keys().next().value);
+        ipaMemo.set(k, r);
+      }
+      return r;
+    })
+    .catch(() => ({ ok: false }));
+};
+
 export const apiPost = (apiBase, path, body) =>
   fetch(apiBase + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());
 
