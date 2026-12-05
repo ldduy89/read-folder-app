@@ -152,13 +152,40 @@ const CHAP_BTN = {
   fontSize: 13,
 };
 
-function CueRows({ cueList, audioOnly, fsSide, touch, seekToCue, savedMatcher, formatClock, loopIndex, toggleLoop }) {
+function CueRows({ cueList, audioOnly, fsSide, touch, seekToCue, savedMatcher, formatClock, loopIndex, toggleLoop, chapters = [], seekToChapter }) {
   const cueIndex = useStoreValue(cueIndexStore);
   const gap = useStoreValue(gapStore);
+  // Chapter nằm giữa các câu: chapter có mốc trong khoảng (câu trước, câu này] được chèn trước câu này
+  const lowerOf = (i) => (i > 0 ? cueList[i - 1].start : -Infinity);
+  const chaptersBefore = (i) => chapters.filter((ch) => ch.start > lowerOf(i) && ch.start <= cueList[i].start);
+  const chaptersAfter = cueList.length ? chapters.filter((ch) => ch.start > cueList[cueList.length - 1].start) : [];
+  const chapterRow = (ch, key) => (
+    <div
+      key={key}
+      onClick={() => seekToChapter && seekToChapter(ch)}
+      title="Chapter: bấm để phát từ đây"
+      style={{
+        padding: "8px 10px",
+        margin: "6px 0",
+        cursor: "pointer",
+        background: "#4a3b10",
+        borderTop: "1px solid #ffd700",
+        borderBottom: "1px solid #ffd700",
+        color: "#ffd700",
+      }}
+    >
+      <div style={{ fontWeight: 600 }}>{ch.title}</div>
+      <div style={{ fontSize: "12px", opacity: 0.85 }}>
+        {fmtChapterTime(ch.start)}
+        {ch.vi ? ` · ${ch.vi}` : ""}
+      </div>
+    </div>
+  );
   return (
     <>
       {cueList.map((cue, i) => (
         <React.Fragment key={i}>
+          {chaptersBefore(i).map((ch, k) => chapterRow(ch, "ch" + i + "_" + k))}
           {gap && gap.next === i && (
             <div
               title="Còn bao lâu đến sub tiếp theo"
@@ -245,6 +272,7 @@ function CueRows({ cueList, audioOnly, fsSide, touch, seekToCue, savedMatcher, f
           </div>
         </React.Fragment>
       ))}
+      {chaptersAfter.map((ch, k) => chapterRow(ch, "chend" + k))}
     </>
   );
 }
@@ -662,32 +690,112 @@ const Home = (props) => {
     } catch (e) {}
   }, [subFont]);
   const [cuePanelHidden, setCuePanelHidden] = useState(false); // ẩn khung phụ đề bên phải (danh sách câu)
+  // Độ rộng khung sub bên phải: kéo cạnh trái để đổi, null = mặc định (min(360px, 40vw)); nhớ trong localStorage
+  const [sidePanelWidth, setSidePanelWidth] = useState(() => {
+    try {
+      const v = Number(localStorage.getItem("sidePanelWidth"));
+      return v > 0 ? v : null;
+    } catch (e) {
+      return null;
+    }
+  });
+  const sideDragRef = useRef(null);
+  const startSideDrag = (e) => {
+    e.preventDefault();
+    const panel = document.getElementById("cue_panel");
+    sideDragRef.current = { x: e.clientX, w: panel ? panel.getBoundingClientRect().width : 360 };
+    const onMove = (ev) => {
+      const d = sideDragRef.current;
+      if (!d) return;
+      const maxW = Math.max(240, window.innerWidth * 0.7);
+      const next = Math.min(maxW, Math.max(200, d.w + (d.x - ev.clientX))); // kéo sang trái thì rộng ra
+      setSidePanelWidth(Math.round(next));
+    };
+    const onUp = () => {
+      sideDragRef.current = null;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const panel = document.getElementById("cue_panel");
+      if (panel) {
+        try {
+          localStorage.setItem("sidePanelWidth", String(Math.round(panel.getBoundingClientRect().width)));
+        } catch (err) {}
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+  const resetSideWidth = () => {
+    setSidePanelWidth(null);
+    try {
+      localStorage.removeItem("sidePanelWidth");
+    } catch (e) {}
+  };
   // Khung bên phải có 2 tab: Transcript (phụ đề) và Chapter (danh sách chương, lưu theo từng file)
   const [sideTab, setSideTab] = useState("transcript");
-  const chapterKey = `chapters:${pathViewFile}`;
+  const chapterKey = `chapters:${pathViewFile}`; // khoá localStorage cũ, chỉ dùng để chuyển dữ liệu lên server
+  const chaptersURL = `http://${hostname}:80/chapters/`;
   const [chapterText, setChapterText] = useState("");
   const [chapterDraft, setChapterDraft] = useState("");
   const [chapterEditing, setChapterEditing] = useState(false);
+  // Chapter lưu trên server (giống subtitle): tải theo đường dẫn video
   useEffect(() => {
-    let t = "";
-    try {
-      t = localStorage.getItem(chapterKey) || "";
-    } catch (e) {}
-    setChapterText(t);
-    setChapterDraft(t);
-    setChapterEditing(!parseChapters(t).length);
-  }, [chapterKey]);
+    let alive = true;
+    const url = chaptersURL + pathViewFile.split("/").map(encodeURIComponent).join("/");
+    setChapterText("");
+    setChapterDraft("");
+    setChapterEditing(false);
+    fetch(url)
+      .then((r) => r.json())
+      .then((data) => {
+        if (!alive) return;
+        const t = (data && data.text) || "";
+        if (t) {
+          setChapterText(t);
+          setChapterDraft(t);
+          setChapterEditing(!parseChapters(t).length);
+          return;
+        }
+        // Chưa có trên server: chuyển chapter cũ từ localStorage lên server một lần
+        let local = "";
+        try {
+          local = localStorage.getItem(chapterKey) || "";
+        } catch (e) {}
+        if (!local.trim()) {
+          setChapterEditing(true);
+          return;
+        }
+        fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: local }) })
+          .then((r) => r.json())
+          .then((d) => {
+            if (!alive || !d || !d.ok) return;
+            setChapterText(local);
+            setChapterDraft(local);
+            setChapterEditing(!parseChapters(local).length);
+            try {
+              localStorage.removeItem(chapterKey);
+            } catch (e) {}
+          })
+          .catch(() => {});
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [pathViewFile]);
   const chapters = useMemo(() => parseChapters(chapterText), [chapterText]);
   const chapterNowSec = (state.played || 0) * (state.duration || 0);
   const chapterIdx = chapters.reduce((acc, c, i) => (c.start <= chapterNowSec + 0.5 ? i : acc), -1);
   const saveChapters = (text) => {
-    try {
-      if (text.trim()) localStorage.setItem(chapterKey, text);
-      else localStorage.removeItem(chapterKey);
-    } catch (e) {}
     setChapterText(text);
     setChapterDraft(text);
     setChapterEditing(!parseChapters(text).length);
+    // Text rỗng = xoá chapter trên server
+    fetch(chaptersURL + pathViewFile.split("/").map(encodeURIComponent).join("/"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    }).catch(() => {});
   };
   const seekToChapter = (ch) => {
     const player = playerRef.current;
@@ -1609,6 +1717,53 @@ const Home = (props) => {
     scheduleSeekSave();
     setStateElm({ playing: true, ...(state.duration > 0 ? { played: target / state.duration } : {}) }); // tua xong thì phát luôn nếu đang dừng
     markSeek();
+  };
+
+  // Lặp lại một chapter: hết đoạn thì tua về đầu chapter và phát tiếp (đoạn = từ chapter này đến chapter sau)
+  const [chapterLoopIdx, setChapterLoopIdx] = useState(-1);
+  const chLoopWaitRef = useRef(false);
+  const chLoopTimerRef = useRef(null);
+  const chLoopSinceRef = useRef(0);
+  useEffect(() => {
+    if (chapterLoopIdx < 0) return;
+    const id = setInterval(() => {
+      if (chLoopWaitRef.current) return;
+      const ch = chapters[chapterLoopIdx];
+      const player = playerRef.current;
+      if (!ch || !player) return;
+      if (Date.now() - chLoopSinceRef.current < 800) return; // chờ lệnh tua ban đầu có hiệu lực
+      const end = chapters[chapterLoopIdx + 1] ? chapters[chapterLoopIdx + 1].start : player.getDuration ? player.getDuration() : 0;
+      if (!end) return;
+      const t = player.getCurrentTime() || 0;
+      if (t < ch.start - 0.5 || t > end + 0.5) {
+        setChapterLoopIdx(-1); // người dùng tua ra ngoài chapter -> tắt lặp
+        return;
+      }
+      if (t >= end - 0.1) {
+        chLoopWaitRef.current = true;
+        player.seekTo(ch.start + 0.01, "seconds");
+        chLoopTimerRef.current = setTimeout(() => {
+          chLoopWaitRef.current = false;
+        }, 300);
+      }
+    }, 150);
+    return () => {
+      clearInterval(id);
+      clearTimeout(chLoopTimerRef.current);
+      chLoopWaitRef.current = false;
+    };
+  }, [chapterLoopIdx, chapters]);
+  const toggleChapterLoop = (i) => {
+    if (chapterLoopIdx === i) {
+      setChapterLoopIdx(-1);
+      return;
+    }
+    const ch = chapters[i];
+    if (!ch || !playerRef.current) return;
+    chLoopSinceRef.current = Date.now();
+    setLoopIndex(-1); // tắt lặp phụ đề nếu đang bật
+    seekToChapter(ch);
+    setChapterLoopIdx(i);
   };
 
   // Lặp lại một phụ đề: hết cue thì tua ngay về đầu cue và phát tiếp
@@ -3312,6 +3467,14 @@ const Home = (props) => {
                     </div>
                   </div>
                 </div>
+                {(isMouse || audioOnly) && !_.isEmpty(subtitles) && (!fsSide || sideOpen) && !cuePanelHidden && !fsSide && !layoutStacked && (
+                  <div
+                    title="Kéo để đổi độ rộng khung sub (bấm đúp để về mặc định)"
+                    onPointerDown={startSideDrag}
+                    onDoubleClick={resetSideWidth}
+                    style={{ width: 8, flexShrink: 0, alignSelf: "stretch", cursor: "col-resize", touchAction: "none", borderLeft: "1px solid #333" }}
+                  />
+                )}
                 {(isMouse || audioOnly) && !_.isEmpty(subtitles) && (!fsSide || sideOpen) && !cuePanelHidden && (
                   <div
                     id="cue_panel"
@@ -3338,7 +3501,7 @@ const Home = (props) => {
                       touchAction: touch && audioOnly ? "pan-y" : undefined, // cuộn dọc như thường, quẹt ngang để chọn chữ
                       userSelect: audioOnly ? "text" : undefined,
                       WebkitUserSelect: audioOnly ? "text" : undefined,
-                      width: fsSide ? "max(200px, 25vw)" : layoutStacked ? "100%" : "min(360px, 40vw)",
+                      width: fsSide ? "max(200px, 25vw)" : layoutStacked ? "100%" : sidePanelWidth ? `${sidePanelWidth}px` : "min(360px, 40vw)",
                       flexShrink: 0,
                       display: browserFull && isMouse ? "none" : undefined,
                       height: fsSide ? "100%" : audioOnly ? "max(240px, calc(100vh - 130px))" : stacked ? "50vh" : fillH, // chỉ nghe: khung sub chiếm gần hết phần còn lại của màn hình
@@ -3443,6 +3606,7 @@ const Home = (props) => {
                               onClick={() => seekToChapter(ch)}
                               style={{
                                 display: "flex",
+                                alignItems: "center",
                                 gap: 10,
                                 padding: "8px 12px",
                                 cursor: "pointer",
@@ -3453,10 +3617,30 @@ const Home = (props) => {
                               <span style={{ color: "#8ab4f8", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
                                 {fmtChapterTime(ch.start)}
                               </span>
-                              <span>
+                              <span style={{ flex: 1, minWidth: 0 }}>
                                 <div style={{ color: "#eee" }}>{ch.title}</div>
                                 {ch.vi && <div style={{ color: "#999", fontSize: "0.9em" }}>{ch.vi}</div>}
                               </span>
+                              <button
+                                type="button"
+                                title={chapterLoopIdx === i ? "Tắt lặp chapter" : "Lặp lại chapter này"}
+                                aria-label={chapterLoopIdx === i ? "Tắt lặp chapter" : "Lặp lại chapter này"}
+                                aria-pressed={chapterLoopIdx === i}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleChapterLoop(i);
+                                }}
+                                style={{
+                                  flexShrink: 0,
+                                  background: "none",
+                                  border: "none",
+                                  padding: 4,
+                                  cursor: "pointer",
+                                  color: chapterLoopIdx === i ? "#ffd700" : "#888",
+                                }}
+                              >
+                                <RepeatIcon width="16" height="16" />
+                              </button>
                             </div>
                           ))}
                         </div>
@@ -3476,6 +3660,8 @@ const Home = (props) => {
                         formatClock={formatClock}
                         loopIndex={loopIndex}
                         toggleLoop={toggleLoop}
+                        chapters={chapters}
+                        seekToChapter={seekToChapter}
                       />
                     )}
                   </div>

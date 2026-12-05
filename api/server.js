@@ -184,6 +184,7 @@ app.get("/public/*", function (req, res) {
       }
     });
     cleanSubs(folderNames, fullPath).catch(() => {});
+    cleanChapters(folderNames, fullPath);
     cleanMediaCache(folderNames, fullPath, dir);
     convertSubtitle(paths).catch((e) => console.log("convertSubtitle error:", e.message));
     res.send(list);
@@ -789,6 +790,66 @@ require("./translate")(app); // /translate, /tts (dịch + giọng đọc)
 // Route API ở trên đã được xử lý trước; còn lại là file tĩnh của React hoặc đường dẫn SPA.
 const APP_BUILD = require("path").join(__dirname, "build");
 app.use(express.static(APP_BUILD));
+// ---- Chapter của từng video: lưu như subtitle, ở chapters/<đường dẫn>.json ----
+const chaptersDir = path.join(__dirname, "chapters");
+const safeSegs = (raw) => String(raw || "").split("/").filter((p) => p && p !== "." && p !== "..");
+const chapterFileOf = (segs) => {
+  const stem = segs[segs.length - 1].replace(new RegExp(fileTypes.join("|"), "g"), "");
+  return path.join(chaptersDir, ...segs.slice(0, -1), stem + ".json");
+};
+const videoExists = (segs) => {
+  const dir = resolveFolder(segs.slice(0, -1));
+  return !!dir && fs.existsSync(path.join(dir, segs[segs.length - 1]));
+};
+// Xoá chapter của các video không còn trong thư mục (chạy mỗi lần quét thư mục)
+const cleanChapters = (fileNames, fullPath) => {
+  try {
+    const dir = path.join(chaptersDir, ...fullPath);
+    if (!fs.existsSync(dir)) return;
+    const stems = new Set(fileNames.map((f) => f.replace(new RegExp(fileTypes.join("|"), "g"), "")));
+    fs.readdirSync(dir).forEach((name) => {
+      if (!name.endsWith(".json")) return;
+      if (!stems.has(name.slice(0, -5))) {
+        try {
+          fs.rmSync(path.join(dir, name), { force: true });
+        } catch (error) {}
+      }
+    });
+  } catch (error) {}
+};
+
+app.get("/chapters/*", (req, res) => {
+  try {
+    const segs = safeSegs(req.params[0]);
+    if (!segs.length) return res.json({ text: "" });
+    const file = chapterFileOf(segs);
+    if (!fs.existsSync(file)) return res.json({ text: "" });
+    res.json({ text: String(JSON.parse(fs.readFileSync(file, "utf8")).text || "") });
+  } catch (error) {
+    console.log("chapters get error:", error.message);
+    res.json({ text: "" });
+  }
+});
+
+app.post("/chapters/*", express.json({ limit: "1mb" }), (req, res) => {
+  try {
+    const segs = safeSegs(req.params[0]);
+    if (!segs.length || !videoExists(segs)) return res.status(404).json({ ok: false, error: "Không tìm thấy video." });
+    const text = String((req.body && req.body.text) || "");
+    const file = chapterFileOf(segs);
+    if (!text.trim()) {
+      fs.rmSync(file, { force: true });
+      return res.json({ ok: true, text: "" });
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ text }));
+    res.json({ ok: true, text });
+  } catch (error) {
+    console.log("chapters save error:", error.message);
+    res.status(500).json({ ok: false, error: "Không lưu được chapter." });
+  }
+});
+
 app.get("*", function (req, res, next) {
   if (req.method !== "GET") return next();
   res.sendFile(require("path").join(APP_BUILD, "index.html"), function (err) {
