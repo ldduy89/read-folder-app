@@ -273,6 +273,37 @@ const fmtDate = (ts) => (ts ? new Date(ts).toLocaleDateString("vi-VN") : "");
 // Ghi chú cũ chưa có ngày tạo thì dùng ngày cập nhật
 const createdOf = (n) => n.createdAt || n.updatedAt;
 
+// ---- Nhóm ghi chú ----
+// Ghi chú không có nhóm (group rỗng) được gom vào một nhóm riêng "Không có nhóm", luôn nằm cuối
+const NO_GROUP = "Không có nhóm";
+const NEW_GROUP = "__new__";
+const groupOf = (n) => (n.group || "").trim();
+// Chia danh sách (đã sắp theo vị trí) thành các khối nhóm theo thứ tự xuất hiện đầu tiên; nhóm rỗng xếp cuối
+const groupBlocks = (list) => {
+  const names = [];
+  list.forEach((n) => {
+    const g = groupOf(n);
+    if (!names.includes(g)) names.push(g);
+  });
+  names.sort((a, b) => (a === "") - (b === ""));
+  return names.map((g) => ({ name: g, items: list.filter((n) => groupOf(n) === g) }));
+};
+// Nhóm đang thu gọn (tên nhóm; "" là nhóm không có nhóm), lưu trên trình duyệt
+const COLLAPSED_KEY = "cctNotesCollapsed";
+const loadCollapsed = () => {
+  try {
+    const v = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch (e) {
+    return [];
+  }
+};
+const saveCollapsed = (v) => {
+  try {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify(v));
+  } catch (e) {}
+};
+
 const CSS = `
 .nt{--bg:#282c34;--fg:#e6e6e6;--muted:#9aa0a6;--line:#3e4451;--hover:#333a45;--sel:#3a4150;--accent:#61afef;--title:#61afef;min-height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;box-sizing:border-box}
 .nt *{box-sizing:border-box}
@@ -339,12 +370,57 @@ const CSS = `
 .nt input[type=text],.nt textarea{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
 .nt textarea{min-height:200px;resize:vertical}
 .nt .modal .actions{display:flex;justify-content:flex-end;gap:8px}
+.nt .list{position:relative}
+.nt .ghead{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;width:100%;padding:8px 14px;background:var(--bg);border:0;border-bottom:1px solid var(--line);color:#e5c07b;font:inherit;font-size:12px;font-weight:600;text-align:left;cursor:pointer}
+.nt .ghead:hover{background:var(--hover)}
+.nt .gchev{width:10px;color:var(--muted);font-size:10px}
+.nt .ghead span:last-child{color:var(--muted);font-weight:400;margin-left:auto}
+.nt .stack .ghead{position:static;background:none;border:0;padding:18px 0 0;font-size:13px}
+.nt .grp{display:grid;gap:8px}
+.nt .grp .sel{display:block;width:100%}
+.nt .fld{display:grid;gap:4px;color:var(--muted);font-size:13px}
+.nt .ghead.drop{background:rgba(229,192,123,.16);box-shadow:inset 0 0 0 1px #e5c07b}
+.nt .item.drop-before{box-shadow:inset 0 2px 0 #e5c07b}
 @media (max-width:700px){
   .nt .split{flex-direction:column}
   .nt .list{width:auto;max-height:40vh;border-right:0;border-bottom:1px solid var(--line)}
   .nt .stack{padding:8px 14px 40px}
 }
 `;
+
+// Chọn nhóm: nhóm có sẵn, "Không có nhóm", hoặc "+ Nhóm mới" để gõ tên nhóm mới
+const GroupPicker = ({ value, groups, onChange }) => {
+  const [creating, setCreating] = useState(() => !!value && !groups.includes(value));
+  const options = [
+    { value: "", label: NO_GROUP },
+    ...groups.map((g) => ({ value: g, label: g })),
+    { value: NEW_GROUP, label: "+ Nhóm mới…" },
+  ];
+  const pick = (v) => {
+    if (v === NEW_GROUP) {
+      setCreating(true);
+      onChange("");
+      return;
+    }
+    setCreating(false);
+    onChange(v);
+  };
+  return (
+    <div className="grp">
+      <Select value={creating ? NEW_GROUP : value} options={options} onChange={pick} title="Nhóm" />
+      {creating && (
+        <input
+          type="text"
+          autoFocus
+          aria-label="Tên nhóm mới"
+          placeholder="Tên nhóm mới"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
+    </div>
+  );
+};
 
 const Notes = () => {
   const apiBase = apiBaseOf();
@@ -355,7 +431,7 @@ const Notes = () => {
   const listRef = useRef(null);
   // Dịch chuyển của từng dòng khi đang kéo, để chừa chỗ cho dòng đang kéo
   const dragShift = (j) => {
-    if (!drag || drag.over == null || drag.over === drag.from) return 0;
+    if (!drag || drag.move || drag.over == null || drag.over === drag.from) return 0;
     const { from, over, h } = drag;
     if (j === from) return (over - from) * h;
     if (from < over && j > from && j <= over) return -h;
@@ -368,6 +444,12 @@ const Notes = () => {
     setTimeout(() => setNoAnim(false), 0);
   };
   const [view, setView] = useState(loadView);
+  const [collapsed, setCollapsed] = useState(loadCollapsed);
+  const toggleGroup = (name) => {
+    const next = collapsed.includes(name) ? collapsed.filter((g) => g !== name) : [...collapsed, name];
+    setCollapsed(next);
+    saveCollapsed(next);
+  };
   const [selId, setSelId] = useState(null);
   const [modal, setModal] = useState(null); // null | { id?, title, content, err } — hộp thoại (chế độ danh sách)
   const [inline, setInline] = useState(null); // null | { id, title, content, err } — sửa trực tiếp (chế độ liền nhau)
@@ -375,6 +457,11 @@ const Notes = () => {
   const [trWord, setTrWord] = useState(null); // { text, anchor, id, hoverId } từ / đoạn đang dịch
 
   const current = notes.find((n) => n.id === selId) || notes[0] || null;
+  // Danh sách hiển thị theo nhóm: các khối liền nhau, flat là thứ tự hiển thị (dùng cho kéo thả)
+  const blocks = groupBlocks(notes);
+  const flat = blocks.flatMap((b) => b.items);
+  const showGroupHeads = notes.some((n) => groupOf(n));
+  const allGroups = useMemo(() => [...new Set(notes.map(groupOf).filter(Boolean))], [notes]);
 
   // Từ đã lưu -> tô sáng trong nội dung; cập nhật ngay khi lưu / xoá từ (kể cả ở tab khác)
   const [savedSrcs, setSavedSrcs] = useState(() => getWords().map((w) => w.src));
@@ -428,8 +515,30 @@ const Notes = () => {
 
   const changeLevel = (lv) => {
     setLevel(lv);
+    levelRef.current = lv;
     saveLevel(lv); // áp dụng cho lần bấm đọc tiếp theo (audio đang phát đã tạo xong rồi)
+    fetch(apiBase + "/notes-prefs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ level: lv }),
+    }).catch(() => {}); // lưu trên máy chủ để trình duyệt khác dùng cùng trình độ, nên dùng lại được file đã có
   };
+  // Lấy trình độ chung từ máy chủ khi mở trang (lỗi mạng thì giữ trình độ đã lưu trên máy này)
+  useEffect(() => {
+    let alive = true;
+    fetch(apiBase + "/notes-prefs")
+      .then((r) => r.json())
+      .then((j) => {
+        if (!alive || !j || !j.ok || !LEVELS.some((l) => l.id === j.level)) return;
+        setLevel(j.level);
+        levelRef.current = j.level;
+        saveLevel(j.level);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // Lặp lại một câu: phát từ đầu câu đến cuối câu, nghỉ LOOP_GAP ms rồi phát lại, đến khi dừng
   const [loopIdx, setLoopIdx] = useState(-1); // chỉ số câu đầu của đoạn đang lặp (trong danh sách flatSentences), -1 là không lặp
@@ -894,10 +1003,11 @@ const Notes = () => {
     const now = Date.now();
     const existing = draft.id ? notes.find((n) => n.id === draft.id) : null;
     const compare = draft.compare || "";
+    const group = (draft.group || "").trim();
     const topPos = notes.length ? Math.min(...notes.map((n) => n.pos)) - 1 : 0;
     const note = existing
-      ? { ...existing, title, content: draft.content, compare, updatedAt: now, createdAt: createdOf(existing) }
-      : { id: newId(), title, content: draft.content, compare, updatedAt: now, createdAt: now, pos: topPos };
+      ? { ...existing, title, content: draft.content, compare, group, updatedAt: now, createdAt: createdOf(existing) }
+      : { id: newId(), title, content: draft.content, compare, group, updatedAt: now, createdAt: now, pos: topPos };
     commit(existing ? notes.map((n) => (n.id === note.id ? note : n)) : [note, ...notes]);
     setSelId(note.id);
     setSync({ busy: true, text: "Đang lưu…", err: false });
@@ -937,26 +1047,39 @@ const Notes = () => {
     setSync({ busy: false, text: s2.text, err: s2.err });
   };
 
-  // Đổi vị trí: đưa ghi chú ở vị trí from sang vị trí to, rồi đồng bộ các ghi chú đã đổi chỗ
-  const reorder = (from, to) => {
-    if (from === to || from < 0 || to < 0 || from >= notes.length || to >= notes.length) return;
-    const arr = [...notes];
-    const [moved] = arr.splice(from, 1);
-    arr.splice(to, 0, moved);
+  // Chuyển ghi chú ở vị trí from (trong danh sách hiển thị) sang nhóm toGroup, đứng trước ghi chú beforeId (null = cuối nhóm).
+  // Đổi thứ tự trong cùng nhóm cũng dùng hàm này. Chỉ đồng bộ các ghi chú có vị trí hoặc nhóm thay đổi.
+  const moveNote = (base, from, toGroup, beforeId) => {
+    if (from < 0 || from >= base.length) return;
     const now = Date.now();
-    const next = arr.map((n, k) => (n.pos === k ? n : { ...n, pos: k, updatedAt: now }));
-    const changed = next.filter((n) => n.pos !== notes.find((o) => o.id === n.id).pos);
+    const moved = base[from];
+    const arr = base.filter((_, k) => k !== from);
+    const at = beforeId ? arr.findIndex((n) => n.id === beforeId) : -1;
+    arr.splice(at < 0 ? arr.length : at, 0, { ...moved, group: toGroup });
+    const next = arr.map((n, k) => {
+      const o = notes.find((x) => x.id === n.id);
+      if (o && o.pos === k && groupOf(o) === groupOf(n)) return o;
+      return { ...n, pos: k, updatedAt: now };
+    });
+    const changed = next.filter((n) => notes.find((x) => x.id === n.id) !== n);
     commit(next);
     if (!changed.length) return;
     setSync({ busy: true, text: "Đang lưu thứ tự…", err: false });
-    // Đổi thứ tự không đổi nội dung nên không xoá audio đã cache
+    // Đổi thứ tự / đổi nhóm không đổi nội dung nên không xoá audio đã cache
     Promise.all(changed.map((note) => call("/notes-upsert", { note, contentChanged: false }))).then((rs) => {
       const bad = rs.find((r) => !r.ok);
       report(bad || { ok: true }, "Đã đồng bộ thứ tự ✓");
     });
   };
+  // Đổi chỗ trong cùng nhóm: đưa ghi chú ở from về vị trí to
+  const reorder = (base, from, to) => {
+    if (from === to || from < 0 || to < 0 || from >= base.length || to >= base.length) return;
+    const arr = base.filter((_, k) => k !== from);
+    const before = to < arr.length ? arr[to].id : null;
+    moveNote(base, from, groupOf(base[from]), before);
+  };
 
-  const openEdit = (note) => setModal({ id: note.id, title: note.title, content: note.content || "", compare: note.compare || "", err: "" });
+  const openEdit = (note) => setModal({ id: note.id, title: note.title, content: note.content || "", compare: note.compare || "", group: note.group || "", err: "" });
 
   // Nội dung có tô sáng từ đã lưu, bôi đen để dịch, rê chuột vào từ đã lưu để xem nghĩa (dùng chung cho cả hai chế độ)
   // Chặn sự kiện bôi đen / dịch khi bấm icon đọc câu
@@ -1164,8 +1287,16 @@ const Notes = () => {
       {view === "stack" ? (
         <div className="stack">
           {notes.length === 0 && <div className="empty">Chưa có ghi chú. Bấm “+ Thêm” để tạo.</div>}
-          {notes.map((n) => (
-            <div className="blk" key={n.id} onPointerDown={() => leaveNote(n.id)}>
+          {flat.map((n, i) => (
+            <React.Fragment key={n.id}>
+            {showGroupHeads && (i === 0 || groupOf(flat[i - 1]) !== groupOf(n)) && (
+              <button type="button" className="ghead" onClick={() => toggleGroup(groupOf(n))} aria-expanded={!collapsed.includes(groupOf(n))}>
+                <span className="gchev">{collapsed.includes(groupOf(n)) ? "▸" : "▾"}</span>
+                <span>{groupOf(n) || NO_GROUP}</span>
+                <span>{flat.filter((x) => groupOf(x) === groupOf(n)).length}</span>
+              </button>
+            )}
+            {!collapsed.includes(groupOf(n)) && <div className="blk" key={n.id} onPointerDown={() => leaveNote(n.id)}>
               <h3>
                 <span>{n.title}</span>
                 <span className="sp" />
@@ -1184,7 +1315,7 @@ const Notes = () => {
                     <button
                       type="button"
                       className="btn sm"
-                      onClick={() => setInline({ id: n.id, title: n.title, content: n.content || "", compare: n.compare || "", err: "" })}
+                      onClick={() => setInline({ id: n.id, title: n.title, content: n.content || "", compare: n.compare || "", group: n.group || "", err: "" })}
                     >
                       Sửa
                     </button>
@@ -1203,6 +1334,11 @@ const Notes = () => {
                     placeholder="Tiêu đề *"
                     value={inline.title}
                     onChange={(e) => setInline({ ...inline, title: e.target.value, err: "" })}
+                  />
+                  <GroupPicker
+                    value={inline.group || ""}
+                    groups={allGroups}
+                    onChange={(g) => setInline({ ...inline, group: g, err: "" })}
                   />
                   <textarea
                     aria-label="Nội dung"
@@ -1223,7 +1359,8 @@ const Notes = () => {
               ) : (
                 renderText(n, "txt")
               )}
-            </div>
+            </div>}
+            </React.Fragment>
           ))}
         </div>
       ) : (
@@ -1232,30 +1369,76 @@ const Notes = () => {
             className="list"
             ref={listRef}
             onDragOver={(e) => {
-              // Tính vị trí đích theo toạ độ con trỏ trên danh sách (không theo dòng đang bị trượt),
-              // nên dòng không bị nhấp nháy khi chính nó đổi chỗ
+              // Vị trí tính theo offsetTop (không bị ảnh hưởng bởi hiệu ứng trượt của dòng).
+              // Thả trong cùng nhóm thì đổi chỗ; thả lên tiêu đề / dòng của nhóm khác thì chuyển ghi chú sang nhóm đó.
               e.preventDefault();
               const el = listRef.current;
               if (!el || !drag) return;
-              const r = el.getBoundingClientRect();
-              const idx = Math.min(notes.length - 1, Math.max(0, Math.floor((e.clientY - r.top + el.scrollTop) / drag.h)));
-              if (idx !== drag.over) setDrag({ ...drag, over: idx });
+              const y = e.clientY - el.getBoundingClientRect().top + el.scrollTop;
+              let hit = null;
+              el.querySelectorAll("[data-drop]").forEach((node) => {
+                if (node.offsetTop <= y) hit = node;
+              });
+              if (!hit) return;
+              const g = hit.dataset.group;
+              const isItem = hit.dataset.kind === "item";
+              let next;
+              if (g === groupOf(flat[drag.from])) {
+                const idx = isItem ? Number(hit.dataset.idx) : drag.gFrom;
+                next = { ...drag, over: Math.min(drag.gTo, Math.max(drag.gFrom, idx)), move: false, toGroup: null, before: null };
+              } else {
+                const before = isItem ? flat[Number(hit.dataset.idx)].id : ((flat.find((n) => groupOf(n) === g) || {}).id || null);
+                next = { ...drag, move: true, toGroup: g, before };
+              }
+              if (next.over !== drag.over || next.move !== drag.move || next.toGroup !== drag.toGroup || next.before !== drag.before) setDrag(next);
             }}
             onDrop={(e) => {
               e.preventDefault();
-              if (drag) reorder(drag.from, drag.over);
+              if (drag) {
+                if (drag.move) {
+                  moveNote(flat, drag.from, drag.toGroup, drag.before);
+                  // Nhóm đích đang thu gọn thì mở ra để thấy ghi chú vừa chuyển vào
+                  if (collapsed.includes(drag.toGroup)) {
+                    const next = collapsed.filter((g) => g !== drag.toGroup);
+                    setCollapsed(next);
+                    saveCollapsed(next);
+                  }
+                } else reorder(flat, drag.from, drag.over);
+              }
               endDrag();
             }}
           >
             {notes.length === 0 && <div className="empty">Chưa có ghi chú. Bấm “+ Thêm” để tạo.</div>}
-            {notes.map((n, i) => (
-              <div
+            {flat.map((n, i) => (
+              <React.Fragment key={n.id}>
+              {showGroupHeads && (i === 0 || groupOf(flat[i - 1]) !== groupOf(n)) && (
+                <button
+                  type="button"
+                  className={"ghead" + (drag && drag.move && drag.toGroup === groupOf(n) ? " drop" : "")}
+                  data-drop="1"
+                  data-kind="head"
+                  data-group={groupOf(n)}
+                  onClick={() => toggleGroup(groupOf(n))}
+                  aria-expanded={!collapsed.includes(groupOf(n))}
+                >
+                  <span className="gchev">{collapsed.includes(groupOf(n)) ? "▸" : "▾"}</span>
+                  <span>{groupOf(n) || NO_GROUP}</span>
+                  <span>{flat.filter((x) => groupOf(x) === groupOf(n)).length}</span>
+                </button>
+              )}
+              {!collapsed.includes(groupOf(n)) && <div
                 key={n.id}
-                className={"item" + (current && current.id === n.id ? " on" : "") + (drag && drag.from === i ? " dragging" : "") + (noAnim ? " noanim" : "")}
+                data-idx={i}
+                data-drop="1"
+                data-kind="item"
+                data-group={groupOf(n)}
+                className={"item" + (current && current.id === n.id ? " on" : "") + (drag && drag.from === i ? " dragging" : "") + (noAnim ? " noanim" : "") + (drag && drag.move && drag.before === n.id ? " drop-before" : "")}
                 style={{ transform: `translateY(${dragShift(i)}px)` }}
                 draggable
                 onDragStart={(e) => {
-                  setDrag({ from: i, over: i, h: e.currentTarget.getBoundingClientRect().height });
+                  const blk = blocks.find((b) => b.items.includes(n));
+                  const gFrom = flat.indexOf(blk.items[0]);
+                  setDrag({ from: i, over: i, h: e.currentTarget.getBoundingClientRect().height, gFrom, gTo: gFrom + blk.items.length - 1, move: false, toGroup: null, before: null });
                   e.dataTransfer.effectAllowed = "move";
                   e.dataTransfer.setData("text/plain", n.id);
                 }}
@@ -1269,7 +1452,8 @@ const Notes = () => {
                   <b>{n.title}</b>
                   <small>{fmtDate(createdOf(n))}</small>
                 </div>
-              </div>
+              </div>}
+              </React.Fragment>
             ))}
           </div>
 
@@ -1278,6 +1462,7 @@ const Notes = () => {
               <>
                 <h2>{current.title}</h2>
                 <span className="muted">Ngày tạo: {fmtDate(createdOf(current))}</span>
+                <span className="muted"> · Nhóm: {groupOf(current) || NO_GROUP}</span>
                 <div className="actions">
                   {speakButton(current)}
                   <button type="button" className="btn" onClick={() => openEdit(current)}>
@@ -1353,6 +1538,14 @@ const Notes = () => {
               Tiêu đề *
               <input type="text" autoFocus value={modal.title} onChange={(e) => setModal({ ...modal, title: e.target.value, err: "" })} />
             </label>
+            <div className="fld">
+              <span>Nhóm</span>
+              <GroupPicker
+                value={modal.group || ""}
+                groups={allGroups}
+                onChange={(g) => setModal({ ...modal, group: g, err: "" })}
+              />
+            </div>
             <label>
               Nội dung
               <textarea value={modal.content} onChange={(e) => setModal({ ...modal, content: e.target.value })} />

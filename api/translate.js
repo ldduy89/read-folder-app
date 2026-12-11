@@ -859,6 +859,7 @@ module.exports = (app) => {
     title: escCell(n.title),
     content: escCell(n.content),
     compare: escCell(n.compare || ""),
+    group: escCell((n.group || "").trim()),
     pos: Number.isFinite(Number(n.pos)) ? Number(n.pos) : 0,
     updatedAt: n.updatedAt || Date.now(),
     createdAt: n.createdAt || n.updatedAt || Date.now()
@@ -869,7 +870,7 @@ module.exports = (app) => {
     const title = unescCell(r.title).trim();
     let updatedAt = typeof r.updatedAt === "number" ? r.updatedAt : Date.parse(r.updatedAt) || 0;
     const createdAt = typeof r.createdAt === "number" ? r.createdAt : Date.parse(r.createdAt) || updatedAt;
-    return { id, title: title || "(không tiêu đề)", content: unescCell(r.content), compare: unescCell(r.compare), pos: Number(r.pos) || 0, updatedAt, createdAt };
+    return { id, title: title || "(không tiêu đề)", content: unescCell(r.content), compare: unescCell(r.compare), group: unescCell(r.group).trim(), pos: Number(r.pos) || 0, updatedAt, createdAt };
   };
   const noteCfg = () => {
     const cfg = syncCfg();
@@ -897,6 +898,22 @@ module.exports = (app) => {
   app.get("/notes-pull", safe(async () => {
     const { notes = [] } = await syncCall(noteCfg(), null, "notes");
     return { ok: true, notes: notes.map(fromNoteRow).filter(Boolean) };
+  }));
+
+  // ---- Trình độ nghe dùng chung cho mọi trình duyệt (tên file cache có chứa trình độ nên phải giống nhau) ----
+  const PREFS_FILE = path.join(__dirname, "notes-prefs.json");
+  const loadPrefs = () => {
+    try {
+      return JSON.parse(fs.readFileSync(PREFS_FILE, "utf8")) || {};
+    } catch (e) {
+      return {};
+    }
+  };
+  app.get("/notes-prefs", safe(async () => ({ ok: true, level: safeLevel(loadPrefs().level) })));
+  app.post("/notes-prefs", guard, json, safe(async (req) => {
+    const level = safeLevel(req.body && req.body.level);
+    fs.writeFileSync(PREFS_FILE, JSON.stringify({ level }));
+    return { ok: true, level };
   }));
 
   // ---- Đọc ghi chú bằng Gemini TTS, cache file WAV theo từng đoạn ----
@@ -935,7 +952,7 @@ module.exports = (app) => {
     const sp = safeSpeakers(speakersRaw);
     if (!sp) return { text, plain: text, multi: null, voice: SPEAKER_VOICES[0], tag: "s" };
     const labelRe = (n) => new RegExp("^[ \\t]*" + escRe(n) + ":[ \\t]*", "gm");
-    const present = sp.filter((n) => new RegExp("^[ \\t]*" + escRe(n) + ":\s", "m").test(text));
+    const present = sp.filter((n) => new RegExp("^[ \\t]*" + escRe(n) + ":\\s", "m").test(text));
     let plain = text;
     for (const n of sp) plain = plain.replace(labelRe(n), "");
     plain = plain.trim() || text;
@@ -1219,6 +1236,8 @@ module.exports = (app) => {
         console.warn(`[tts] ${model}: ${e.message}`);
       }
     }
+    // Hội thoại 2 người: không fallback sang Google (chỉ đọc được 1 giọng), báo lỗi rõ ràng để không cache nhầm
+    if (plan.multi) throw new Error(`Gemini không đọc được hội thoại 2 giọng: ${lastErr ? lastErr.message : "?"}`);
     try {
       return { buf: await googleMp3(plan.plain, lang), ext: "mp3" };
     } catch (e) {

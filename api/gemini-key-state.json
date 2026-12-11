@@ -1,9 +1,8 @@
 {
   "active": {
-    "tts:gemini-2.5-flash-preview-tts": "e4339d68",
-    "translate": "e4339d68"
+    "tts:gemini-2.5-flash-preview-tts": "388a244e",
+    "translate": "e4339d68",
+    "tts:gemini-3.1-flash-tts-preview": "e4339d68"
   },
-  "cool": {
-    "translate|9997b073": 1796453480987
-  }
+  "cool": {}
 }
