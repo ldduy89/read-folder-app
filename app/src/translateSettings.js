@@ -25,6 +25,14 @@ const Settings = ({ apiBase }) => {
   const [msg, setMsg] = useState({ g: null, s: null, t: null });
   const [testLines, setTestLines] = useState([]);
   const say = (k, text, ok) => setMsg((m) => ({ ...m, [k]: text ? { text, ok } : null }));
+  // Kết quả đồng bộ cấu hình với tab "Cấu hình" trên Google Sheet (server trả về trường sync)
+  const syncNote = (r) => {
+    const v = String((r && r.sync) || "");
+    if (v === "pushed") return " · đã đồng bộ lên Sheet";
+    if (v === "pulled") return " · đã lấy cấu hình từ Sheet";
+    if (v === "error") return " · chưa kéo được cấu hình từ Sheet (kiểm tra URL / mã bí mật)";
+    return v.startsWith("chưa đồng bộ") ? " · " + v : "";
+  };
 
   const load = () =>
     apiGet(apiBase, "/translate-config")
@@ -57,18 +65,18 @@ const Settings = ({ apiBase }) => {
       setGKeys("");
       await load();
     }
-    say("g", r.ok ? `Đã lưu ✓ (thêm ${r.added || 0} key${r.skipped ? `, bỏ ${r.skipped} key trùng` : ""}; hiện có ${r.total})` : r.error, r.ok);
+    say("g", r.ok ? `Đã lưu ✓ (thêm ${r.added || 0} key${r.skipped ? `, bỏ ${r.skipped} key trùng` : ""}; hiện có ${r.total})${syncNote(r)}` : r.error, r.ok);
   };
   const removeKey = async (id) => {
     const r = await post("/translate-config", { removeGeminiKey: id });
     if (r.ok) await load();
-    say("g", r.ok ? "Đã xóa key ✓" : r.error, r.ok);
+    say("g", r.ok ? "Đã xóa key ✓" + syncNote(r) : r.error, r.ok);
   };
   const clearGemini = async () => {
     if (!window.confirm("Xóa tất cả key Gemini?")) return;
     const r = await post("/translate-config", { clearGeminiKeys: true });
     if (r.ok) await load();
-    say("g", r.ok ? "Đã xóa hết key ✓" : r.error, r.ok);
+    say("g", r.ok ? "Đã xóa hết key ✓" + syncNote(r) : r.error, r.ok);
   };
   const testGemini = async () => {
     say("g", "Đang thử…", true);
@@ -87,7 +95,19 @@ const Settings = ({ apiBase }) => {
       setSSecret("");
       await load();
     }
-    say("s", r.ok ? "Đã lưu ✓" : r.error, r.ok);
+    say("s", r.ok ? "Đã lưu ✓" + syncNote(r) : r.error, r.ok);
+  };
+  // Kéo key / model / trình độ từ tab "Cấu hình" về máy (Sheet là bản gốc), rồi tải lại màn hình
+  const pullSheet = async () => {
+    say("s", "Đang kéo từ Sheet…", true);
+    let r;
+    try {
+      r = await apiGet(apiBase, "/config-pull");
+    } catch (e) {
+      r = { ok: false, error: "Không kết nối được máy chủ." };
+    }
+    if (r.ok) await load();
+    say("s", r.ok ? (r.result === "skipped" ? "Chưa nhập URL và mã bí mật của Sheet" : r.result === "pushed" ? "Sheet còn trống nên đã đẩy cấu hình trên máy lên ✓" : "Đã lấy cấu hình từ Sheet ✓") : r.error, r.ok && r.result !== "skipped");
   };
   const testSync = async () => {
     say("s", "Đang thử…", true);
@@ -202,9 +222,12 @@ const Settings = ({ apiBase }) => {
         <button className="btn" onClick={testSync}>
           Thử kết nối
         </button>
+        <button className="btn" onClick={pullSheet}>
+          Kéo cấu hình từ Sheet
+        </button>
         <Msg k="s" />
       </div>
-      <span className="syncstate">Key và mã bí mật được lưu trong file translate-config.json trên máy chạy server, không gửi về trình duyệt.</span>
+      <span className="syncstate">Key và mã bí mật được lưu trong file translate-config.json trên máy chạy server, không gửi về trình duyệt. Key Gemini, model và trình độ nghe được đồng bộ với tab "Cấu hình" trên Sheet (URL và mã bí mật thì nhập tay trên mỗi máy).</span>
     </div>
   );
 };

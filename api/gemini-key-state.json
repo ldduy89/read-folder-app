@@ -1,19 +1,4 @@
 {
-  "active": {
-    "tts:gemini-3.8-flash-lite-tts": "4a83b1a0",
-    "timing": "4a83b1a0",
-    "tts:gemini-2.5-flash-preview-tts": "7b249180",
-    "tts:gemini-3.8-flash-tts": "4a83b1a0",
-    "tts:gemini-3.1-flash-tts-preview": "4a83b1a0"
-  },
-  "cool": {
-    "tts:gemini-2.5-flash-preview-tts|4a83b1a0": 1797060225256,
-    "tts:gemini-2.5-pro-preview-tts|4a83b1a0": 1797060225939,
-    "tts:gemini-2.5-pro-preview-tts|7b249180": 1797060226068,
-    "tts:gemini-2.5-pro-preview-tts|a24bde17": 1797060226257,
-    "tts:gemini-2.5-pro-preview-tts|3bd9080b": 1797060226377,
-    "tts:gemini-2.5-pro-preview-tts|388a244e": 1797060226493,
-    "tts:gemini-2.5-pro-preview-tts|1ebfadc6": 1797060226620,
-    "tts:gemini-2.5-pro-preview-tts|c75f157d": 1797060226781
-  }
+  "active": {},
+  "cool": {}
 }

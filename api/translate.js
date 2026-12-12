@@ -753,12 +753,13 @@ module.exports = (app) => {
     });
   });
 
-  app.get("/translate-config", (req, res) => {
+  app.get("/translate-config", async (req, res) => {
+    await pullQuiet(false);
     const c = getConfig();
     res.json({ hasGeminiKey: c.geminiKeys.length > 0, geminiKeys: keyStatuses(c.geminiKeys), geminiModel: c.geminiModel, syncUrl: c.syncUrl, hasSyncSecret: !!c.syncSecret });
   });
 
-  app.post("/translate-config", guard, json, (req, res) => {
+  app.post("/translate-config", guard, json, async (req, res) => {
     const b = req.body || {};
     const cur = readJson(CONFIG_FILE, {});
     for (const k of ["geminiModel", "syncUrl", "syncSecret"]) {
@@ -793,7 +794,13 @@ module.exports = (app) => {
       keyState.cool = {};
       saveKeyState();
     }
-    res.json({ ok: true, added, skipped, total: keys.length });
+    // Sửa key / model thì đẩy lên Sheet; chỉ đổi URL / mã bí mật của Sheet thì kéo từ Sheet về (Sheet là bản gốc, không ghi đè nó)
+    const cfgEdited = ["addGeminiKeys", "geminiKey", "removeGeminiKey", "clearGeminiKeys", "geminiModel"].some((k) => b[k] !== undefined);
+    const sheetEdited = ["syncUrl", "syncSecret"].some((k) => b[k] !== undefined);
+    let sync = "skipped";
+    if (cfgEdited) sync = await pushQuiet();
+    else if (sheetEdited) sync = await pullQuiet(true);
+    res.json({ ok: true, added, skipped, total: keys.length, sync });
   });
 
   // Thử key: có nhập key (một hoặc nhiều) thì thử các key đó (chưa lưu); không nhập thì thử lần lượt tất cả key đã lưu
@@ -910,23 +917,140 @@ module.exports = (app) => {
       return {};
     }
   };
-  app.get("/notes-prefs", safe(async () => ({ ok: true, level: safeLevel(loadPrefs().level) })));
+  app.get("/notes-prefs", safe(async () => {
+    await pullQuiet(false); // trình độ chung với app mobile qua Sheet
+    return { ok: true, level: safeLevel(loadPrefs().level) };
+  }));
   app.post("/notes-prefs", guard, json, safe(async (req) => {
     const level = safeLevel(req.body && req.body.level);
     fs.writeFileSync(PREFS_FILE, JSON.stringify({ level }));
-    return { ok: true, level };
+    return { ok: true, level, sync: await pushQuiet() };
   }));
+
+  // ---- Đồng bộ cấu hình (key Gemini, model, trình độ nghe) với tab "Cấu hình" trên Google Sheet, giống app mobile ----
+  // Sheet là bản gốc: mở trang / vào Cài đặt thì kéo từ Sheet về (tối đa 1 phút một lần); sửa cài đặt thì đẩy lên Sheet.
+  // URL và mã bí mật của Sheet không đồng bộ (cần có chúng mới nối được Sheet), nhập tay trên mỗi máy.
+  const CFG_KEYS = "gemini.keys";
+  const CFG_MODEL = "gemini.model";
+  const CFG_LEVEL = "tts.level";
+  const LEVEL_IDS = ["A1", "A2", "B1", "B2", "C1", "C2"];
+  let lastPullAt = 0;
+  let pulling = null;
+
+  // Đẩy cài đặt trên máy lên Sheet. Chưa nhập URL / mã bí mật thì bỏ qua.
+  const pushLocalConfig = async () => {
+    const cfg = syncCfg();
+    if (!cfg) return "skipped";
+    const c = getConfig();
+    await syncCall(cfg, {
+      action: "config-set",
+      config: { [CFG_KEYS]: JSON.stringify(c.geminiKeys), [CFG_MODEL]: c.geminiModel, [CFG_LEVEL]: safeLevel(loadPrefs().level) }
+    });
+    lastPullAt = Date.now();
+    return "pushed";
+  };
+
+  // Kéo cài đặt từ Sheet về máy. Sheet còn trống (lần đầu) thì đẩy cài đặt trên máy lên.
+  const pullRemoteConfig = async () => {
+    const cfg = syncCfg();
+    if (!cfg) return "skipped";
+    const { config: remote } = await syncCall(cfg, null, "config");
+    lastPullAt = Date.now();
+    if (!remote || typeof remote !== "object" || !Object.keys(remote).length) return pushLocalConfig();
+
+    const cur = readJson(CONFIG_FILE, {});
+    let changed = false;
+    let added = false;
+    if (remote[CFG_KEYS] !== undefined) {
+      try {
+        const list = JSON.parse(remote[CFG_KEYS] || "[]");
+        if (Array.isArray(list)) {
+          const next = parseKeyList(list.filter((k) => typeof k === "string")).keys.slice(0, MAX_KEYS);
+          // Ô key trên Sheet toàn mục sai định dạng thì giữ nguyên key trên máy
+          if (list.length === 0 || next.length > 0) {
+            const prev = storedKeys(cur);
+            if (JSON.stringify(prev) !== JSON.stringify(next)) {
+              cur.geminiKeys = next;
+              delete cur.geminiKey;
+              added = next.some((k) => !prev.includes(k));
+              changed = true;
+            }
+          }
+        }
+      } catch (e) {
+        // Ô key trên Sheet bị sửa sai định dạng: giữ nguyên key trên máy
+      }
+    }
+    const model = String(remote[CFG_MODEL] || "").trim().slice(0, 500);
+    if (model && model !== String(cur.geminiModel || "").trim()) {
+      cur.geminiModel = model;
+      changed = true;
+    }
+    if (changed) {
+      writeJson(CONFIG_FILE, cur);
+      pruneKeyState(storedKeys(cur));
+      if (added) {
+        keyState.cool = {}; // có key mới: bỏ trạng thái nghỉ để thử lại ngay
+        saveKeyState();
+      }
+    }
+    const level = String(remote[CFG_LEVEL] || "");
+    if (LEVEL_IDS.includes(level) && level !== safeLevel(loadPrefs().level)) fs.writeFileSync(PREFS_FILE, JSON.stringify({ level }));
+    return "pulled";
+  };
+
+  // Kéo có giới hạn tần suất; nhiều yêu cầu cùng lúc dùng chung một lần kéo
+  const pullThrottled = (force) => {
+    if (!syncCfg()) return Promise.resolve("skipped");
+    if (!force && Date.now() - lastPullAt < 60e3) return Promise.resolve("fresh");
+    if (!pulling) {
+      pulling = pullRemoteConfig()
+        .catch((e) => {
+          lastPullAt = Date.now() - 30e3; // lỗi mạng / sai mã: thử lại sau 30 giây, không thử ở mọi yêu cầu
+          throw e;
+        })
+        .finally(() => {
+          pulling = null;
+        });
+    }
+    return pulling;
+  };
+  // Dùng trước khi trả cấu hình cho trình duyệt: chờ tối đa 6 giây, lỗi thì dùng bản trên máy (không làm hỏng yêu cầu chính)
+  const pullQuiet = async (force) => {
+    let timer;
+    try {
+      return await Promise.race([pullThrottled(force), new Promise((r) => (timer = setTimeout(() => r("slow"), 6000)))]);
+    } catch (e) {
+      console.warn(`[config] không kéo được cấu hình từ Sheet: ${e.message}`);
+      return "error";
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  // Đẩy sau khi sửa cài đặt; trả về chữ báo kết quả cho trình duyệt
+  const pushQuiet = async () => {
+    try {
+      return await pushLocalConfig();
+    } catch (e) {
+      console.warn(`[config] không đẩy được cấu hình lên Sheet: ${e.message}`);
+      return "chưa đồng bộ lên Sheet (" + (e.message || "lỗi") + ")";
+    }
+  };
+
+  app.get("/config-pull", safe(async () => ({ ok: true, result: await pullThrottled(true) })));
+  app.post("/config-push", guard, json, safe(async () => ({ ok: true, result: await pushLocalConfig() })));
+  setTimeout(() => pullQuiet(false), 2000); // mở server: kéo cấu hình một lần (lỗi chỉ ghi log)
 
   // ---- Đọc ghi chú bằng Gemini TTS, cache file WAV theo từng đoạn ----
   // File nằm trong api/tts-cache/<noteId>-<đoạn>-<hash nội dung>.wav
   // Sửa hoặc xoá ghi chú thì xoá toàn bộ file audio của ghi chú đó.
   // Thử lần lượt; model nào lỗi (kể cả hết hạn mức) thì chuyển sang model kế tiếp
   const GEMINI_TTS_MODELS = [
-    "gemini-3.8-flash-tts",
-    "gemini-3.8-flash-lite-tts",
-    "gemini-3.1-flash-tts-preview",
-    "gemini-2.5-pro-preview-tts",
     "gemini-2.5-flash-preview-tts",
+    "gemini-2.5-pro-preview-tts",
+    "gemini-3.1-flash-tts-preview",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.8-flash-tts",
   ];
   const GEMINI_TTS_VOICE = "Kore";
   // Chỉ hai model này mới cần tách hội thoại thành từng lượt nói (mỗi lượt khai báo speaker); các model còn lại nhận nguyên khối văn bản có nhãn "Tên:"
