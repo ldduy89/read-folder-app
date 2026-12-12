@@ -1,4 +1,8 @@
 {
-  "active": {},
+  "active": {
+    "tts:gemini-2.5-flash-preview-tts": "c75f157d",
+    "timing": "c75f157d",
+    "tts:gemini-3.8-flash-tts": "c75f157d"
+  },
   "cool": {}
 }

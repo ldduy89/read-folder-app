@@ -1046,11 +1046,11 @@ module.exports = (app) => {
   // Sửa hoặc xoá ghi chú thì xoá toàn bộ file audio của ghi chú đó.
   // Thử lần lượt; model nào lỗi (kể cả hết hạn mức) thì chuyển sang model kế tiếp
   const GEMINI_TTS_MODELS = [
-    "gemini-2.5-flash-preview-tts",
-    "gemini-2.5-pro-preview-tts",
-    "gemini-3.1-flash-tts-preview",
-    "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.1-flash-tts-preview",
+    "gemini-2.5-pro-preview-tts",
+    "gemini-2.5-flash-preview-tts",
   ];
   const GEMINI_TTS_VOICE = "Kore";
   // Chỉ hai model này mới cần tách hội thoại thành từng lượt nói (mỗi lượt khai báo speaker); các model còn lại nhận nguyên khối văn bản có nhãn "Tên:"
