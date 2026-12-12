@@ -108,7 +108,7 @@ const flatSentences = (content, speakers) => {
         let spoken = part.trim();
         const l = speakers ? labelOf(spoken) : null;
         if (l && speakers.includes(l)) spoken = spoken.slice(spoken.indexOf(":") + 1).trim(); // nhãn người nói không được đọc
-        out.push({ line: i, part: k, w: spoken.length + 12 }); // +12: thời gian nghỉ cuối câu tính theo ký tự
+        out.push({ line: i, part: k, text: part, w: spoken.length + 12 }); // text: để khớp mốc chỉnh tay và gửi lên server căn thời gian
       });
     });
   return out;
@@ -673,6 +673,25 @@ const Notes = () => {
     }
   };
 
+  // Gửi WAV đã ghép lên server để Gemini đọc thời điểm từng câu (giây). Lỗi hoặc tắt thì trả về null.
+  const fetchGeminiTimes = async (noteId, lv, sentences, blob) => {
+    try {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      const res = await fetch(apiBase + "/notes-timing", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: noteId, level: lv, sentences: sentences.map((x) => x.text), wav: btoa(bin) }),
+      });
+      const j = await res.json();
+      if (!j.ok || !Array.isArray(j.marks) || j.marks.length !== sentences.length) return null;
+      return { marks: j.marks, ends: j.ends };
+    } catch {
+      return null;
+    }
+  };
+
   // Đọc một dãy đoạn văn bản thành một file có thanh tua
   const speakTexts = async (noteId, texts, speakers, sentences, loopAt) => {
     stopSpeak();
@@ -694,7 +713,12 @@ const Notes = () => {
       ttsRef.current.audio = audio;
       ttsRef.current.url = url;
       ttsRef.current.level = lv;
-      const mk = sentences ? computeMarks(sentences, wav.pauses, wav.duration) : null; // chỉ khi đọc cả ghi chú
+      // Mốc theo khoảng nghỉ (để so sánh) và mốc Gemini đọc từ audio (dùng khi có); chỉ khi đọc cả ghi chú
+      const pauseMk = sentences ? computeMarks(sentences, wav.pauses, wav.duration) : null;
+      const gem = sentences ? await fetchGeminiTimes(noteId, lv, sentences, wav.blob) : null;
+      if (mine !== ttsRef.current.id) return; // đã bấm dừng trong lúc chờ Gemini
+      const mk = gem || pauseMk;
+      console.log("[timing]", JSON.stringify({ src: gem ? "gemini" : "pause", pause: pauseMk && pauseMk.marks, gemini: gem && gem.marks }));
       if (mk) {
         ttsRef.current.autoMarks = mk.marks.slice();
         ttsRef.current.autoEnds = mk.ends.slice();
@@ -703,14 +727,16 @@ const Notes = () => {
       ttsRef.current.marks = mk ? mk.marks : null;
       ttsRef.current.ends = mk ? mk.ends : null;
       audio.onloadedmetadata = () => {
-          setPlayer((p) => p && { ...p, duration: isFinite(audio.duration) ? audio.duration : 0 });
+        setPlayer((p) => p && { ...p, duration: isFinite(audio.duration) && audio.duration > 0 ? audio.duration : p.duration });
       };
       audio.ontimeupdate = () => setPlayer((p) => p && { ...p, cur: audio.currentTime });
       audio.onplay = () => setPlayer((p) => p && { ...p, playing: true });
       audio.onpause = () => setPlayer((p) => p && { ...p, playing: false });
       audio.onended = () => setPlayer((p) => p && { ...p, playing: false, cur: 0 });
       setTts(null);
-      setPlayer({ noteId, duration: 0, cur: 0, playing: false });
+      // loadedmetadata có thể đã phát từ lúc new Audio(url) (trước khi chờ Gemini căn thời gian) nên không còn gọi lại;
+      // lấy độ dài trực tiếp: audio.duration nếu đã có, không thì độ dài WAV vừa ghép
+      setPlayer({ noteId, duration: isFinite(audio.duration) && audio.duration > 0 ? audio.duration : wav.duration, cur: 0, playing: false });
       if (loopAt && ttsRef.current.marks && loopAt.from < ttsRef.current.marks.length) {
         if (audio.readyState < 1) await new Promise((res) => audio.addEventListener("loadedmetadata", res, { once: true }));
         startLoop(loopAt.from, loopAt.to, !!loopAt.once); // đọc xong thì lặp (hoặc chỉ phát một lần) đoạn được chọn

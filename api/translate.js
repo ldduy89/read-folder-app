@@ -146,8 +146,9 @@ const cooldownFor = (r) => {
   return Math.min(6 * 3600e3, Math.max(5000, ms));
 };
 // Gọi call(key) lần lượt qua các key. call trả { ok, status, error, ... }.
-// Key ok -> ghi nhớ làm key hiện tại và trả kết quả. Key hết hạn mức / sai -> cho nghỉ rồi thử key kế. Lỗi không do key (400 khác, 404, nội dung bị chặn) -> dừng, không đổi key.
-const withKeys = async (scope, keys, call) => {
+// Key ok -> ghi nhớ làm key hiện tại và trả kết quả. Key hết hạn mức / sai -> cho nghỉ rồi thử key kế. Lỗi không do key (400 khác, 404, nội dung bị chặn) -> dừng, không đổi key,
+// trừ khi opts.allKeys = true: khi đó vẫn thử hết các key còn lại (không phạt key) rồi mới trả lỗi cuối cùng.
+const withKeys = async (scope, keys, call, opts = {}) => {
   const order = orderKeys(scope, keys);
   if (!keys.length) return { ok: false, status: 0, error: "Chưa có Gemini API key (vào Cài đặt dịch để nhập)." };
   if (!order.length) {
@@ -177,7 +178,7 @@ const withKeys = async (scope, keys, call) => {
       console.warn(`[gemini] key …${key.slice(-4)} lỗi ${last.status} (${scope}), nghỉ ${fmtWait(cooldownFor(last))}, thử key kế`);
       continue;
     }
-    if (last.status === 0 || last.status >= 500) continue; // lỗi mạng / máy chủ: thử key kế nhưng không phạt key
+    if (opts.allKeys || last.status === 0 || last.status >= 500) continue; // lỗi mạng / máy chủ (hoặc allKeys): thử key kế nhưng không phạt key
     break;
   }
   return last;
@@ -921,13 +922,15 @@ module.exports = (app) => {
   // Sửa hoặc xoá ghi chú thì xoá toàn bộ file audio của ghi chú đó.
   // Thử lần lượt; model nào lỗi (kể cả hết hạn mức) thì chuyển sang model kế tiếp
   const GEMINI_TTS_MODELS = [
-    "gemini-2.5-flash-preview-tts",
-    "gemini-2.5-pro-preview-tts",
-    "gemini-3.1-flash-tts-preview",
-    "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.1-flash-tts-preview",
+    "gemini-2.5-pro-preview-tts",
+    "gemini-2.5-flash-preview-tts",
   ];
   const GEMINI_TTS_VOICE = "Kore";
+  // Chỉ hai model này mới cần tách hội thoại thành từng lượt nói (mỗi lượt khai báo speaker); các model còn lại nhận nguyên khối văn bản có nhãn "Tên:"
+  const TURN_SPLIT_MODELS = new Set(["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]);
   // Gemini TTS hiểu chỉ dẫn dạng "Say <cách đọc>: <nội dung>"; chỉnh câu ở đây để đổi tốc độ / cách đọc từng trình độ
   const LEVEL_PROMPTS = {
     A1: "Say very slowly and clearly, like a teacher speaking to a beginner, with a short pause between sentences: ",
@@ -966,6 +969,63 @@ module.exports = (app) => {
   const TTS_DIR = path.join(__dirname, "tts-cache");
   const crypto = require("crypto");
 
+  // Cắt "tiếng rè" cuối đoạn của model TTS mới: sau khoảng lặng thật xuất hiện một chuỗi xung ngắn (< 0.5s), chạm sát biên độ tối đa
+  // và/hoặc đổi dấu liên tục, đôi khi có khoảng mất tín hiệu (toàn số 0) xen giữa. Giọng nói thật peak thấp hơn nhiều và đổi dấu thưa.
+  // Từ cuối lùi về, gặp khoảng lặng (>= 30ms) mà phần sau nó là nhiễu thì cắt tại khoảng lặng đó, lặp lại đến khi phần sau khoảng lặng gần nhất là giọng nói thật.
+  const trimTailBurst = (samples, rate) => {
+    const w = Math.floor(rate / 100); // cửa sổ 10ms
+    const nw = Math.floor(samples.length / w);
+    if (nw < 20) return samples;
+    const rms = new Array(nw);
+    const zc = new Array(nw);
+    const peak = new Array(nw);
+    for (let j = 0; j < nw; j++) {
+      let e = 0;
+      let z = 0;
+      let p = 0;
+      for (let k = j * w; k < j * w + w; k++) {
+        const v = samples[k];
+        e += v * v;
+        const a = v < 0 ? -v : v;
+        if (a > p) p = a;
+        if (k > j * w && samples[k - 1] < 0 !== v < 0) z++;
+      }
+      rms[j] = Math.sqrt(e / w);
+      zc[j] = z / w;
+      peak[j] = p;
+    }
+    const SIL = 250; // dưới mức này coi là lặng
+    const MAX_LOOK = 100; // chỉ xét 1 giây cuối
+    const MAX_REGION = 50; // phần nhiễu dài tối đa 0.5s
+    let end = nw; // cửa sổ cuối (không gồm) của phần được giữ
+    const lowest = Math.max(0, nw - MAX_LOOK);
+    for (;;) {
+      // khoảng lặng gần nhất trước `end`: tìm cửa sổ lặng cuối cùng, rồi lùi qua cả dãy lặng liền nhau
+      let g = end - 1;
+      while (g >= lowest && rms[g] >= SIL) g--;
+      if (g < lowest) break;
+      let gs = g;
+      while (gs > lowest && rms[gs - 1] < SIL) gs--;
+      const region = end - (g + 1); // số cửa sổ phía sau khoảng lặng
+      if (region < 1 || region > MAX_REGION) break;
+      let clip = 0;
+      let noisy = 0;
+      for (let j = g + 1; j < end; j++) {
+        if (peak[j] >= 32000) clip++;
+        if (rms[j] > 3000 && zc[j] > 0.15) noisy++;
+      }
+      if (clip < 3 && noisy < 3) break; // giọng nói thật: dừng
+      end = gs; // cắt tại đầu khoảng lặng, rồi xét tiếp khoảng lặng trước đó
+      if (end <= lowest) break;
+    }
+    if (end === nw) return samples;
+    // Lùi tiếp qua đoạn rất nhỏ ngay trước điểm cắt (tiếng click nhỏ báo hiệu nhiễu sắp tới), rồi giữ 60ms đuôi tự nhiên, không lấn qua điểm cắt
+    let e2 = end;
+    while (e2 > lowest && rms[e2 - 1] < 1500) e2--;
+    const keep = Math.min(e2 * w + Math.floor(rate * 0.06), end * w);
+    return samples.slice(0, keep);
+  };
+
   // Cắt đuôi nhiễu: chỉ cắt khi 30ms+ cuối đoạn là "bùng lên" (biên độ lớn và đổi dấu liên tục).
   // Đuôi giọng nói bình thường suy giảm dần nên không bị cắt. Trả về mảng mẫu đã cắt.
   const trimNoisyTail = (samples, rate) => {
@@ -999,6 +1059,7 @@ module.exports = (app) => {
     let samples = new Int16Array(n0);
     for (let k = 0; k < n0; k++) samples[k] = pcm.readInt16LE(k * 2);
     // Cắt đoạn nhiễu ở cuối (nếu có), rồi làm mờ đầu và cuối để không có tiếng "click" / gãy
+    samples = trimTailBurst(samples, rate);
     samples = trimNoisyTail(samples, rate);
     const n = samples.length;
     const fadeIn = Math.min(Math.floor(rate * 0.01), n); // 10 ms
@@ -1028,24 +1089,60 @@ module.exports = (app) => {
     return Buffer.concat([h, pcm]);
   };
 
+  // Hội thoại 2 người: tách thành từng lượt nói, mỗi lượt khai báo người nói (chỉ dùng cho TURN_SPLIT_MODELS)
+  const multiParts = (plan, level, withStyle = true) => {
+    const names = plan.multi;
+    const segs = [];
+    for (const line of plan.text.split("\n")) {
+      if (!line.trim()) continue;
+      const m = /^\s*([^:]+):\s*(.*)$/.exec(line);
+      const who = m ? m[1].trim() : "";
+      if (names.includes(who)) segs.push({ speaker: who, text: m[2].trim() });
+      else if (segs.length) segs[segs.length - 1].text += "\n" + line.trim();
+      else segs.push({ speaker: names[0], text: line.trim() });
+    }
+    const parts = segs.map((g) => ({ text: g.text, speech_metadata: { speaker: g.speaker } }));
+    if (withStyle && parts.length) parts[0].text = LEVEL_PROMPTS[safeLevel(level)] + parts[0].text;
+    return parts;
+  };
+
+  // Hội thoại 2 người: model mới -> tách từng lượt nói; model cũ -> một khối văn bản giữ nguyên nhãn "Tên:"
+  // Một người nói / không phải hội thoại: đọc văn bản đã bỏ nhãn như trước
+  const contentParts = (plan, model, level) => {
+    const prefix = LEVEL_PROMPTS[safeLevel(level)];
+    // Model 3.8 đọc nguyên văn mọi chữ trong contents, nên ở đây chỉ để lời thoại; cách đọc nằm ở systemInstruction (styleInstruction)
+    if (TURN_SPLIT_MODELS.has(model)) return plan.multi ? multiParts(plan, level, false) : [{ text: plan.plain }];
+    if (!plan.multi) return [{ text: prefix + plan.plain }];
+    return [{ text: prefix.trimEnd() + "\n" + plan.text }];
+  };
+  // Cách đọc cho model 3.8: lấy từ LEVEL_PROMPTS, bỏ "Say " ở đầu và dấu ":" ở cuối
+  const styleInstruction = (level) =>
+    "Read the user's text aloud exactly as written, in this style: " +
+    LEVEL_PROMPTS[safeLevel(level)].replace(/^Say\s+/i, "").replace(/:\s*$/, "").trim() +
+    ". Never speak these instructions or any other words that are not in the text.";
+
   // Gọi Gemini, trả về WAV; lỗi thì throw Error có thông báo tiếng Việt
   const geminiWav = async (plan, model, level, key) => {
-    const r = await httpFetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      timeout: 60000,
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: plan.multi
-          ? LEVEL_PROMPTS[safeLevel(level)].replace(/:\s*$/, "") + `. Read this conversation between ${plan.multi[0]} and ${plan.multi[1]}:\n` + plan.text
-          : LEVEL_PROMPTS[safeLevel(level)] + plan.plain }] }],
-        generationConfig: {
-          responseModalities: ["AUDIO"],
-          speechConfig: plan.multi
-            ? { multiSpeakerVoiceConfig: { speakerVoiceConfigs: plan.multi.map((n, k) => ({ speaker: n, voiceConfig: { prebuiltVoiceConfig: { voiceName: SPEAKER_VOICES[k] } } })) } }
-            : { voiceConfig: { prebuiltVoiceConfig: { voiceName: plan.voice } } }
-        }
-      })
-    });
+    const useSys0 = TURN_SPLIT_MODELS.has(model);
+    const send = (useSys) =>
+      httpFetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        timeout: 60000,
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: contentParts(plan, model, level) }],
+          ...(useSys ? { systemInstruction: { parts: [{ text: styleInstruction(level) }] } } : {}),
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: plan.multi
+              ? { multiSpeakerVoiceConfig: { speakerVoiceConfigs: plan.multi.map((n, k) => ({ speaker: n, voiceConfig: { prebuiltVoiceConfig: { voiceName: SPEAKER_VOICES[k] } } })) } }
+              : { voiceConfig: { prebuiltVoiceConfig: { voiceName: plan.voice } } }
+          }
+        })
+      });
+    let r = await send(useSys0);
+    // Model không nhận systemInstruction (HTTP 400): gửi lại không kèm cách đọc, tránh phải đổi model chỉ vì lý do này
+    if (!r.ok && useSys0 && r.status === 400 && /instruction/i.test(r.text)) r = await send(false);
     let data = null;
     try {
       data = JSON.parse(r.text);
@@ -1066,7 +1163,7 @@ module.exports = (app) => {
     return wavFromPcm(Buffer.from(inline.inlineData.data, "base64"), rate);
   };
 
-  // Thử lần lượt các key cho một model; lỗi thì ném Error có thông báo tiếng Việt
+  // Thử lần lượt TẤT CẢ các key cho một model (kể cả khi lỗi 400/404 không do key); hết key mới ném Error có thông báo tiếng Việt
   const geminiWavKeys = async (plan, model, level) => {
     const cfg = getConfig();
     const r = await withKeys("tts:" + model, cfg.geminiKeys, async (key) => {
@@ -1075,16 +1172,36 @@ module.exports = (app) => {
       } catch (e) {
         return { ok: false, status: e.status || 0, error: e.raw || e.message, shown: e.message };
       }
-    });
+    }, { allKeys: true }); // thử hết các key của model này rồi synthesize mới đổi sang model kế
     if (r.ok) return r.buf;
     throw new Error(r.shown || r.error);
+  };
+
+  // File WAV đã cache từ trước khi có trimTailBurst: cắt nhiễu cuối một lần rồi ghi đè; không có nhiễu thì giữ nguyên
+  const fixCachedWav = (file, buf) => {
+    try {
+      if (buf.length < 100 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE" || buf.readUInt16LE(22) !== 1 || buf.readUInt16LE(34) !== 16) return buf;
+      const rate = buf.readUInt32LE(24);
+      const n = Math.floor((buf.length - 44) / 2);
+      const samples = new Int16Array(n);
+      for (let k = 0; k < n; k++) samples[k] = buf.readInt16LE(44 + k * 2);
+      const t = trimTailBurst(samples, rate);
+      if (t.length >= n) return buf;
+      const pcm = Buffer.alloc(t.length * 2);
+      for (let k = 0; k < t.length; k++) pcm.writeInt16LE(t[k], k * 2);
+      const fixed = wavFromPcm(pcm, rate);
+      fs.writeFileSync(file, fixed);
+      return fixed;
+    } catch (e) {
+      return buf;
+    }
   };
 
   // Chỉ cho phép id chữ-số để tên file an toàn
   const safeNoteId = (id) => String(id || "").replace(/[^A-Za-z0-9]/g, "");
   const ttsBase = (id, index, text, level, tag) => {
     const hash = crypto.createHash("sha1").update(text).digest("hex").slice(0, 10);
-    return path.join(TTS_DIR, `${id}-${index}-${hash}-${safeLevel(level)}-${tag}-v3`);
+    return path.join(TTS_DIR, `${id}-${index}-${hash}-${safeLevel(level)}-${tag}-v4`); // v4: bỏ audio cũ (model 3.8 từng đọc cả câu chỉ dẫn cách đọc)
   };
 
   const chunkTextSrv = (text, max = 180) => {
@@ -1167,7 +1284,8 @@ module.exports = (app) => {
     const keep = validTtsHashes(content);
     for (const f of fs.readdirSync(TTS_DIR)) {
       if (!f.startsWith(sid + "-")) continue;
-      const hash = f.slice(sid.length + 1).split("-")[1]; // <số đoạn>-<hash>-v3.<ext>
+      if (f.includes("-timing-")) continue; // mốc thời gian theo nội dung: xoá khi xoá ghi chú
+      const hash = f.slice(sid.length + 1).split("-")[1]; // <số đoạn>-<hash>-v4.<ext>
       if (!keep.has(hash)) {
         try {
           fs.unlinkSync(path.join(TTS_DIR, f));
@@ -1245,6 +1363,88 @@ module.exports = (app) => {
     }
   };
 
+  // ---- Mốc thời gian từng câu: Gemini nghe chính WAV đã ghép và trả về mili giây ----
+  const timingPrompt = (sents) =>
+    "The audio reads the numbered sentences below, in order. For each sentence give the time in MILLISECONDS " +
+    "(integers), measured from the start of the audio, when the speaker starts and finishes saying it. Ignore silence. " +
+    `Reply ONLY with a JSON array of ${sents.length} objects like [{"i": 1, "start": 0, "end": 1200}].\n\n` +
+    sents.map((t, i) => `${i + 1}. ${t}`).join("\n");
+
+  // Đọc thời điểm từng câu từ WAV (base64). Trả về { marks, ends } theo giây, và mili giây gốc.
+  const geminiTimes = async (wavB64, sents) => {
+    const cfg = getConfig();
+    const r = await withKeys("timing", cfg.geminiKeys, async (key) => {
+      const res = await httpFetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.geminiModel)}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        timeout: 120000,
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ inlineData: { mimeType: "audio/wav", data: wavB64 } }, { text: timingPrompt(sents) }] }],
+          generationConfig: { responseMimeType: "application/json" }
+        })
+      });
+      let data = null;
+      try {
+        data = JSON.parse(res.text);
+      } catch (e) {}
+      if (!res.ok) {
+        const msg = (data && data.error && data.error.message) || res.text.slice(0, 200);
+        return { ok: false, status: res.status, error: `HTTP ${res.status}: ${msg}`, shown: `Gemini lỗi HTTP ${res.status}: ${msg}` };
+      }
+      const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+      return { ok: true, raw: parts.map((p) => p.text || "").join("") };
+    });
+    if (!r.ok) throw new Error(r.shown || r.error || "Gemini không trả về mốc thời gian.");
+
+    const arr = JSON.parse(r.raw.replace(/^\s*```(?:json)?/i, "").replace(/```\s*$/, "").trim());
+    if (!Array.isArray(arr) || arr.length !== sents.length) throw new Error("Gemini trả về sai số lượng câu.");
+    const starts = [];
+    const ends = [];
+    for (const it of arr) {
+      const s0 = Number(it && it.start);
+      const e0 = Number(it && it.end);
+      if (!Number.isFinite(s0) || !Number.isFinite(e0)) throw new Error("Gemini trả về thời điểm không hợp lệ.");
+      starts.push(Math.max(0, s0) / 1000);
+      ends.push(Math.max(0, e0) / 1000);
+    }
+    // Không để đầu câu lùi về trước cuối câu trước, hoặc cuối nhỏ hơn đầu
+    for (let k = 0; k < starts.length; k++) {
+      if (k > 0 && starts[k] < ends[k - 1]) starts[k] = ends[k - 1];
+      if (ends[k] < starts[k]) ends[k] = starts[k];
+    }
+    return { marks: starts, ends, ms: arr.map((it) => ({ start: it.start, end: it.end })) };
+  };
+
+  // Chỉ nhận dữ liệu lớn cho route này (WAV base64 của cả ghi chú)
+  const bigJson = express.json({ limit: "30mb" });
+
+  app.post("/notes-timing", guard, bigJson, async (req, res) => {
+    const fail = (error) => res.json({ ok: false, error });
+    try {
+      const id = safeNoteId(req.body && req.body.id);
+      const level = safeLevel(req.body && req.body.level);
+      const sents = Array.isArray(req.body && req.body.sentences) ? req.body.sentences.map((s) => String(s).slice(0, 2000)) : [];
+      const wav = String((req.body && req.body.wav) || "");
+      if (!id || !sents.length || !wav) return fail("Thiếu dữ liệu căn thời gian.");
+      if (!fs.existsSync(TTS_DIR)) fs.mkdirSync(TTS_DIR, { recursive: true });
+
+      // Cache theo nội dung các câu + trình độ: sửa nội dung thì tạo mốc mới
+      const hash = crypto.createHash("sha1").update(sents.join("\n") + "|" + level).digest("hex").slice(0, 10);
+      const file = path.join(TTS_DIR, `${id}-timing-${hash}-${level}-v1.json`);
+      if (fs.existsSync(file)) {
+        return res.json({ ok: true, cached: true, ...JSON.parse(fs.readFileSync(file, "utf8")) });
+      }
+
+      const t = await geminiTimes(wav, sents);
+      const out = { marks: t.marks, ends: t.ends, geminiMs: t.ms };
+      fs.writeFileSync(file, JSON.stringify(out));
+      res.json({ ok: true, cached: false, ...out });
+    } catch (e) {
+      console.warn(`[timing] ${e.message}`);
+      fail(e.message || "Lỗi căn thời gian.");
+    }
+  });
+
   app.post("/notes-tts", guard, json, async (req, res) => {
     const fail = (error) => res.json({ ok: false, error });
     try {
@@ -1259,7 +1459,10 @@ module.exports = (app) => {
       const base = ttsBase(id, index, text, level, plan.tag);
       for (const ext of ["wav", "mp3"]) {
         const file = `${base}.${ext}`;
-        if (fs.existsSync(file)) return res.set("Content-Type", ext === "wav" ? "audio/wav" : "audio/mpeg").send(fs.readFileSync(file));
+        if (fs.existsSync(file)) {
+          const raw = fs.readFileSync(file);
+          return res.set("Content-Type", ext === "wav" ? "audio/wav" : "audio/mpeg").send(ext === "wav" ? fixCachedWav(file, raw) : raw);
+        }
       }
       const out = await synthesize(plan, lang, level);
       fs.writeFileSync(`${base}.${out.ext}`, out.buf);
