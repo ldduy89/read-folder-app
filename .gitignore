@@ -5,6 +5,7 @@
 */audios
 */build
 */subtitles
+*/tts-cache
 /.pnp
 .pnp.js
 
