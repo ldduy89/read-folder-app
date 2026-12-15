@@ -175,6 +175,14 @@ const computeMarks = (sents, pauses, D) => {
   return { marks, ends };
 };
 // Chỉ số câu đang đọc tại thời điểm t
+// Mốc câu dạng 00:00.000 (giống app)
+const fmtMsWeb = (sec) => {
+  const ms = Math.max(0, Math.round(sec * 1000));
+  const m = Math.floor(ms / 60000);
+  const s = Math.floor((ms % 60000) / 1000);
+  const r = ms % 1000;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(r).padStart(3, "0")}`;
+};
 const sentenceAt = (marks, t) => {
   let i = 0;
   while (i + 1 < marks.length && marks[i + 1] <= t + 0.05) i++;
@@ -224,14 +232,6 @@ const loadEnds = () => {
 };
 const saveEnds = (o) => localStorage.setItem(END_KEY, JSON.stringify(o));
 // Hiện / ẩn các nút tùy chỉnh của từng câu (mặc định ẩn, chỉ còn nút lặp cả dòng màu vàng)
-const SHOW_TOOLS_KEY = "notes-show-tools";
-const loadShowTools = () => {
-  try {
-    return localStorage.getItem(SHOW_TOOLS_KEY) === "1";
-  } catch (e) {
-    return false;
-  }
-};
 // Áp các mốc đã chỉnh tay (đầu / cuối câu) lên mảng mốc tự động marks, ends. Chỉ dùng mục còn khớp nội dung câu.
 // Mốc chỉnh gắn với trình độ (A1..C2) vì tốc độ đọc khác nhau thì thời lượng và quãng lặng khác nhau.
 const epKey = (noteId, lv) => noteId + "|" + lv;
@@ -358,6 +358,20 @@ const CSS = `
 .nt .snd.snd-start.on,.nt .snd.snd-end.on{color:var(--accent)}
 .nt .snd.snd-end-clear{color:#e06c75;font-size:14px}
 .nt .rate-pick{min-width:90px}
+.nt .sed{display:flex;flex-direction:column;color:var(--fg);padding-bottom:8px}
+.nt .sed-head{display:flex;align-items:center;justify-content:space-between;padding:8px 0 10px;border-bottom:1px solid var(--line);font-weight:600;margin-bottom:4px}
+.nt .sed-link{background:none;border:0;color:var(--accent);font:inherit;font-weight:600;cursor:pointer;padding:4px 2px}
+.nt .sed-body{padding:0}
+.nt .sed-line{margin:16px 0 6px;color:var(--muted);font-size:13px}
+.nt .sed-row{padding:10px 12px;border-radius:10px;margin-bottom:8px;border:1px solid transparent}
+.nt .sed-row.on{background:var(--sel);border-color:var(--line)}
+.nt .sed-text{font-size:17px;line-height:1.5;word-break:break-word}
+.nt .sed-row.on .sed-text{color:var(--accent)}
+.nt .sed-time{margin-top:4px;font-size:13px;color:var(--muted)}
+.nt .sed-time .yel{color:#e5c07b}
+.nt .sed-acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.nt .sed-acts button{border:1px solid var(--line);background:none;color:var(--accent);border-radius:8px;padding:5px 10px;font:inherit;font-size:13px;cursor:pointer}
+.nt .sed-acts button.clear{color:#e06c75}
 .nt .cur{background:rgba(97,175,239,.22);border-radius:3px}
 .nt .lvl{padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit;font:inherit}
 .nt.has-player{padding-bottom:64px}
@@ -543,7 +557,16 @@ const Notes = () => {
   // Lặp lại một câu: phát từ đầu câu đến cuối câu, nghỉ LOOP_GAP ms rồi phát lại, đến khi dừng
   const [loopIdx, setLoopIdx] = useState(-1); // chỉ số câu đầu của đoạn đang lặp (trong danh sách flatSentences), -1 là không lặp
   const [loopLast, setLoopLast] = useState(-1); // chỉ số câu cuối của đoạn đang lặp
-  const [showTools, setShowTools] = useState(loadShowTools);
+  const [editNote, setEditNote] = useState(null); // id ghi chú đang mở màn chỉnh câu
+  // Esc: đóng màn chỉnh câu
+  useEffect(() => {
+    if (!editNote) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") setEditNote(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [editNote]);
   const clearLoop = () => {
     const r = ttsRef.current;
     if (r.loop) {
@@ -816,6 +839,21 @@ const Notes = () => {
     speakTexts(note.id, speakers ? dialogueChunks(content, 3000) : chunkText(content, 3000), speakers, flatSentences(note.content, speakers), { from: idx, to: idx });
   };
 
+  // Nghe một câu (phát một lần rồi dừng)
+  const playSentenceOnce = (note, line, part) => {
+    const speakers = detectSpeakers(note.content);
+    const flatS = flatSentences(note.content, speakers);
+    const idx = flatS.findIndex((x) => x.line === line && x.part === part);
+    if (idx < 0) return;
+    const r = ttsRef.current;
+    if (player && player.noteId === note.id && r.audio && r.marks) {
+      startLoop(idx, idx, true);
+      return;
+    }
+    const content = (note.content || "").trim();
+    speakTexts(note.id, speakers ? dialogueChunks(content, 3000) : chunkText(content, 3000), speakers, flatS, { from: idx, to: idx, once: true });
+  };
+
   const playLine = (note, line) => {
     const speakers = detectSpeakers(note.content);
     const rg = lineRanges(note.content, speakers).get(line);
@@ -943,6 +981,23 @@ const Notes = () => {
         stepSentence(e.code === "ArrowRight" ? 1 : -1);
         return;
       }
+      // Mũi tên lên: bật lặp câu đang đọc; bấm lại khi đang lặp đúng câu đó thì tắt lặp.
+      // Mũi tên xuống: dừng / phát tiếp (cùng logic với phím cách).
+      if ((e.code === "ArrowUp" || e.code === "ArrowDown") && !(e.ctrlKey || e.metaKey || e.altKey || e.shiftKey)) {
+        const r = ttsRef.current;
+        if (!r.audio || !r.marks || typing(e.target) || (e.target && e.target.tagName === "INPUT") || document.querySelector(".nt .overlay")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        if (e.code === "ArrowDown") {
+          togglePlay();
+          return;
+        }
+        const i = sentenceAt(r.marks, r.audio.currentTime);
+        if (r.loop && !r.loop.once && i >= r.loop.idx && i <= r.loop.last) clearLoop();
+        else startLoop(i, i);
+        return;
+      }
       if (e.code !== "Space" || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       if (!ttsRef.current.audio || typing(e.target) || document.querySelector(".nt .overlay")) return;
       e.preventDefault(); // không cuộn trang, không "bấm" nút đang được focus (nút Đọc sẽ dừng hẳn audio)
@@ -971,14 +1026,6 @@ const Notes = () => {
     setPlayer((p) => p && { ...p, cur: t });
   };
 
-  const toggleTools = () => {
-    const nv = !showTools;
-    setShowTools(nv);
-    try {
-      localStorage.setItem(SHOW_TOOLS_KEY, nv ? "1" : "0");
-    } catch (e) {}
-  };
-
   const speakButton = (note) => {
     const loading = tts && tts.noteId === note.id;
     const active = loading || (player && player.noteId === note.id);
@@ -992,13 +1039,8 @@ const Notes = () => {
       >
         {loading ? "Đang tải…" : active ? "■ Dừng" : "🔊 Đọc"}
       </button>
-      <button
-        type="button"
-        className={"btn sm" + (showTools ? " on" : "")}
-        onClick={toggleTools}
-        title={showTools ? "Ẩn các nút chỉnh câu" : "Hiện các nút chỉnh câu"}
-      >
-        {showTools ? "Ẩn chỉnh" : "Chỉnh câu"}
+      <button type="button" className="btn sm" onClick={() => setEditNote(note.id)} title="Chỉnh thời gian từng câu">
+        Chỉnh câu
       </button>
       </>
     );
@@ -1118,12 +1160,6 @@ const Notes = () => {
     const hi = marks ? sentenceAt(marks, player.cur) : -1;
     const flat = flatSentences(note.content, speakers);
     const idxOf = new Map(flat.map((x, n) => [x.line + "-" + x.part, n]));
-    const shownLv = ttsRef.current.level || level;
-    const savedEnds = loadEnds()[epKey(note.id, shownLv)] || {};
-    const overridden = (x) => {
-      const v = savedEnds[x.line + "-" + x.part];
-      return !!v && v.text === x.text;
-    };
     const ranges = lineRanges(note.content, speakers);
     const cmpLines = String(note.compare || "").split("\n");
     return (
@@ -1171,62 +1207,6 @@ const Notes = () => {
                     <path d="M21 13v1a4 4 0 0 1-4 4H3" />
                   </svg>
                 </button>
-                {showTools && idxOf && (() => {
-                  const n = idxOf.get(i + "-" + k);
-                  const x = flat[n];
-                  const edited = overridden(x);
-                  const v = edited ? savedEnds[x.line + "-" + x.part] : {};
-                  const btn = (cls, title, onClick, icon) => (
-                    <button
-                      type="button"
-                      className={cls}
-                      title={title}
-                      aria-label={title}
-                      onMouseDown={stopAll}
-                      onMouseUp={stopAll}
-                      onDoubleClick={stopAll}
-                      onTouchStart={stopAll}
-                      onTouchEnd={stopAll}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onClick();
-                      }}
-                    >
-                      {icon}
-                    </button>
-                  );
-                  const svgProps = { width: 14, height: 14, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true" };
-                  return (
-                    <>
-                      {btn(
-                        "snd snd-start" + (Number.isFinite(v.start) ? " on" : ""),
-                        "Đặt đầu câu tại vị trí đang nghe",
-                        () => setSentenceStart(note, n, x),
-                        <svg {...svgProps}>
-                          <path d="M4 5v14" />
-                          <path d="M8 12h12" />
-                          <path d="m14 6-6 6 6 6" />
-                        </svg>
-                      )}
-                      {btn(
-                        "snd snd-end" + (Number.isFinite(v.end) ? " on" : ""),
-                        "Đặt cuối câu tại vị trí đang nghe",
-                        () => setSentenceEnd(note, n, x),
-                        <svg {...svgProps}>
-                          <path d="M4 12h10" />
-                          <path d="m10 6 6 6-6 6" />
-                          <path d="M20 5v14" />
-                        </svg>
-                      )}
-                      {edited && btn(
-                        "snd snd-end-clear",
-                        "Bỏ chỉnh câu này",
-                        () => clearSentenceOverride(note, n, x, flat),
-                        "×"
-                      )}
-                    </>
-                  );
-                })()}
               </React.Fragment>
             );
           })}
@@ -1280,6 +1260,78 @@ const Notes = () => {
         );
       })}
     </div>
+    );
+  };
+
+  // Màn chỉnh câu: tiêu đề + danh sách câu theo dòng; mỗi câu có thời gian và các nút Nghe / Đặt đầu / Đặt cuối / Bỏ chỉnh
+  const renderSentenceEditor = (note) => {
+    const speakers = detectSpeakers(note.content);
+    const lines = (note.content || "").split("\n");
+    const flat = flatSentences(note.content, speakers);
+    const idxOf = new Map(flat.map((x, n) => [x.line + "-" + x.part, n]));
+    const shownLv = ttsRef.current.level || level;
+    const savedEnds = loadEnds()[epKey(note.id, shownLv)] || {};
+    const ready = player && player.noteId === note.id && ttsRef.current.marks;
+    const marks = ready ? ttsRef.current.marks : null;
+    const ends = ready ? ttsRef.current.ends : null;
+    const hi = ready ? sentenceAt(marks, player.cur) : -1;
+    return (
+      <div className="sed" role="dialog" aria-label="Chỉnh câu">
+        <div className="sed-head">
+          <span>Chỉnh câu · {flat.length} câu</span>
+          <button type="button" className="sed-link" onClick={() => setEditNote(null)}>
+            Xong
+          </button>
+        </div>
+        <div className="sed-body">
+          {lines.map((line, i) => {
+            const parts = splitSentences(line)
+              .map((part, k) => ({ k, core: part.trim(), n: idxOf.get(i + "-" + k) }))
+              .filter((p) => p.n !== undefined && p.core);
+            if (!parts.length) return null;
+            return (
+              <div key={i}>
+                <div className="sed-line">Dòng {i + 1}</div>
+                {parts.map(({ k, core, n }) => {
+                  const x = flat[n];
+                  const key = i + "-" + k;
+                  const edited = !!savedEnds[key] && savedEnds[key].text === x.text;
+                  const v = edited ? savedEnds[key] : {};
+                  const s0 = marks ? marks[n] : undefined;
+                  const e0 = ends ? ends[n] : undefined;
+                  return (
+                    <div key={k} className={"sed-row" + (hi === n ? " on" : "")}>
+                      <div className="sed-text">{core}</div>
+                      <div className="sed-time">
+                        <span className={Number.isFinite(v.start) ? "yel" : ""}>{s0 !== undefined ? fmtMsWeb(s0) : "—"}</span>
+                        {" → "}
+                        <span className={Number.isFinite(v.end) ? "yel" : ""}>{e0 !== undefined && Number.isFinite(e0) ? fmtMsWeb(e0) : "—"}</span>
+                        {edited ? " · đã chỉnh" : ""}
+                      </div>
+                      <div className="sed-acts">
+                        <button type="button" onClick={() => playSentenceOnce(note, i, k)}>
+                          ▶ Nghe
+                        </button>
+                        <button type="button" onClick={() => setSentenceStart(note, n, x)}>
+                          ⇥ Đặt đầu
+                        </button>
+                        <button type="button" onClick={() => setSentenceEnd(note, n, x)}>
+                          ⇤ Đặt cuối
+                        </button>
+                        {edited && (
+                          <button type="button" className="clear" onClick={() => clearSentenceOverride(note, n, x, flat)}>
+                            Bỏ chỉnh
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })}
+        </div>
+      </div>
     );
   };
 
@@ -1383,7 +1435,7 @@ const Notes = () => {
                   {inline.err && <span className="status err">{inline.err}</span>}
                 </div>
               ) : (
-                renderText(n, "txt")
+                editNote === n.id ? renderSentenceEditor(n) : renderText(n, "txt")
               )}
             </div>}
             </React.Fragment>
@@ -1498,7 +1550,7 @@ const Notes = () => {
                     Xóa
                   </button>
                 </div>
-                {renderText(current, "content")}
+                {editNote === current.id ? renderSentenceEditor(current) : renderText(current, "content")}
               </>
             ) : (
               <div className="empty">Chọn một ghi chú bên trái.</div>
