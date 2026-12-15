@@ -1,7 +1,7 @@
 // translateText.js — trang "Dịch đoạn văn" mở ở /translate-text: dán đoạn văn rồi dịch.
 // Dành cho điện thoại: không cần bôi đen chữ trên trang khác, chỉ cần dán (hoặc gõ) rồi bấm Dịch.
 import React, { useEffect, useMemo, useState } from "react";
-import { apiBaseOf, apiGet, fetchIpa, getTarget } from "./translateLib";
+import { apiBaseOf, apiGet, getTarget } from "./translateLib";
 import { CSS } from "./translateWords";
 
 const CHUNK = 4000; // mỗi lần gửi tối đa ~4000 ký tự, đoạn dài hơn được tách theo dòng
@@ -32,7 +32,7 @@ const TranslateText = () => {
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
-  const [ipa, setIpa] = useState(null); // { us, uk } phiên âm văn bản gốc (tiếng Anh, tối đa 600 ký tự)
+  const [ipa, setIpa] = useState(null); // phiên âm US của văn bản gốc (tiếng Anh), lấy từ Gemini
 
   useEffect(() => {
     document.title = "Dịch đoạn văn";
@@ -64,9 +64,8 @@ const TranslateText = () => {
         const r = await apiGet(apiBase, `/translate?target=${encodeURIComponent(target)}&text=${encodeURIComponent(chunks[i])}`);
         if (!r || !r.ok) throw new Error((r && r.error) || "Dịch lỗi.");
         results.push(r.text);
-        if (i === 0 && /^en/i.test(String(r.from || "")) && text.length <= 600) {
-          fetchIpa(apiBase, text).then((p) => p && p.ok && (p.us || p.uk) && setIpa({ us: p.us, uk: p.uk }));
-        }
+        // Phiên âm của câu lấy luôn từ Gemini trong cùng lượt dịch (đoạn đầu)
+        if (i === 0 && r.ipa) setIpa(r.ipa);
         setOutput(results.join("\n"));
       }
     } catch (e) {
@@ -117,8 +116,7 @@ const TranslateText = () => {
 
         {ipa && (
           <div className="mb-2 rounded-[10px] border border-[var(--line)] p-3 text-[15px] leading-[1.6] text-[var(--muted)] break-words">
-            {ipa.us && <div><b>US</b> {ipa.us}</div>}
-            {ipa.uk && <div><b>UK</b> {ipa.uk}</div>}
+            <div>{ipa}</div>
           </div>
         )}
 

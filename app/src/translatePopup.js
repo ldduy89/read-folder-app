@@ -3,7 +3,7 @@
 // Server: GET {apiBase}/translate?text=&target=  và  GET {apiBase}/tts?text=&lang=  (api/translate.js)
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { hitGroup } from "./assLayer";
-import { apiGet, copyText, createSpeaker, fetchIpa, getTarget, isEnglishWord, getWords, googleDirect, isSingleWordText, setWords, syncOps, wordId } from "./translateLib";
+import { apiGet, createSpeaker, fetchIpa, getTarget, isEnglishWord, getWords, googleDirect, isSingleWordText, setWords, syncOps, wordId } from "./translateLib";
 
 // Mỗi từ loại một dòng: { label: "Tính từ", words: ["hoàn toàn", ...] }, tối đa 3 nghĩa phổ biến nhất
 const dictLines = (dict) =>
@@ -42,21 +42,26 @@ const C = {
     background: "#fff",
     color: "#202124",
     border: "1px solid #dadce0",
-    borderRadius: 10,
+    borderRadius: 14,
     boxShadow: "0 6px 24px rgba(0,0,0,.35)",
     font: "14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
     textAlign: "left",
     overflow: "hidden",
     cursor: "default"
   },
-  bar: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "6px 10px", background: "#f1f3f4", fontSize: 12, color: "#5f6368" },
-  btn: { border: 0, background: "none", cursor: "pointer", color: "#5f6368", fontSize: 12, padding: "2px 6px" },
-  icon: { border: 0, background: "none", cursor: "pointer", color: "#80868b", fontSize: 14, lineHeight: 1, padding: "2px 4px", borderRadius: 4, verticalAlign: "middle" },
-  spk: { border: 0, background: "none", cursor: "pointer", color: "#5f6368", fontSize: 16, lineHeight: 1, padding: "2px 4px", marginRight: 6, borderRadius: 4, verticalAlign: "middle" },
-  src: { padding: "8px 12px", maxHeight: 100, overflow: "auto", whiteSpace: "pre-wrap", wordBreak: "break-word", background: "#fafafa", color: "#5f6368", borderBottom: "1px solid #eee", fontSize: 13 },
-  out: { padding: "10px 12px", maxHeight: 260, overflow: "auto", whiteSpace: "pre-wrap", wordBreak: "break-word" },
-  ipa: { padding: "4px 12px 6px", display: "flex", flexWrap: "wrap", alignItems: "center", background: "#fafafa", color: "#5f6368", borderBottom: "1px solid #eee", fontSize: 13, wordBreak: "break-word" },
-  dict: { padding: "6px 12px 8px", borderTop: "1px solid #eee", maxHeight: 200, overflow: "auto" }
+  head: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 16px 4px", fontSize: 14, color: "#5f6368" },
+  headRight: { display: "flex", alignItems: "center", gap: 14 },
+  save: { border: 0, background: "none", cursor: "pointer", fontSize: 14, padding: "2px 0", color: "#5f6368" },
+  close: { border: 0, background: "none", cursor: "pointer", fontSize: 18, lineHeight: 1, padding: "2px 2px", color: "#5f6368" },
+  srcRow: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, padding: "6px 16px 0" },
+  srcText: { flex: 1, minWidth: 0, fontSize: 24, lineHeight: 1.3, fontWeight: 500, color: "#202124", whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 180, overflow: "auto" },
+  spk: { border: 0, background: "none", cursor: "pointer", color: "#1a73e8", fontSize: 20, lineHeight: 1, padding: "4px 2px", flexShrink: 0 },
+  ipa: { padding: "6px 16px 0", fontSize: 16, color: "#80868b", wordBreak: "break-word" },
+  out: { padding: "12px 16px 4px", fontSize: 18, lineHeight: 1.45, color: "#202124", whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 240, overflow: "auto" },
+  dict: { padding: "4px 16px 14px", fontSize: 15, lineHeight: 1.6, maxHeight: 200, overflow: "auto" },
+  dictLabel: { fontWeight: 600, color: "#202124" },
+  dictWords: { color: "#5f6368" },
+  retry: { border: "1px solid #dadce0", background: "none", cursor: "pointer", borderRadius: 6, padding: "4px 10px", fontSize: 13, color: "#202124" }
 };
 
 /**
@@ -70,7 +75,6 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
   const cardRef = useRef(null);
   const [res, setRes] = useState(null); // null = đang dịch
   const [saved, setSaved] = useState(false);
-  const [copied, setCopied] = useState("");
   const [pos, setPos] = useState({ left: -9999, top: 0 });
   const target = getTarget();
   const src = text.slice(0, 1000);
@@ -93,7 +97,7 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
       setRes({ ok: true, text: sw.meaning, from: sw.from || "auto", to: sw.to || target, via: "saved", detail: sw.detail || "" });
       setSaved(true);
       fetchIpa(apiBase, text).then((r) => {
-        if (alive && r && r.ok && (r.us || r.uk)) setSavedIpa({ us: r.us, uk: r.uk });
+        if (alive && r && r.ok && r.us) setSavedIpa(r.us);
       });
       return () => {
         alive = false;
@@ -110,8 +114,8 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
         alive = false;
       };
     }
-    // Từ đơn tiếng Anh đi thẳng server (một lần gọi trả cả nghĩa + phiên âm); từ đơn khác vẫn thử Google trực tiếp
-    (isSingleWordText(text) && !isEnglishWord(text) ? googleDirect(text, target) : Promise.resolve(null))
+    // Mọi văn bản đi thẳng server: Gemini trả một lần cả bản dịch, từ điển theo từ loại và phiên âm
+    Promise.resolve(null)
       .then((d) => d || apiGet(apiBase, `/translate?target=${encodeURIComponent(target)}&text=${encodeURIComponent(text.slice(0, 5000))}`))
       // Từ đơn mà server không trả từ điển theo từ loại thì lấy thêm từ Google trực tiếp ở trình duyệt (chỉ phần từ loại)
       .then((r) =>
@@ -180,13 +184,7 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
   }, []);
 
   const speak = (t, lang) => speaker.speak(t, lang);
-  const copy = (str, tag) =>
-    copyText(str, cardRef.current, () => {
-      setCopied(tag);
-      setTimeout(() => setCopied(""), 1200);
-    });
-
-  const ipa = res && res.ok ? res.ipa || (res.via === "saved" ? savedIpa : null) : null; // { us, uk } phiên âm từ đơn tiếng Anh, server trả kèm bản dịch
+  const ipa = res && res.ok ? res.ipa || (res.via === "saved" ? savedIpa : null) : null; // phiên âm US của văn bản tiếng Anh, server trả kèm bản dịch
   const lines = res && res.ok ? (res.via === "saved" ? parseDetail(res.detail) : dictLines(res.dict)) : [];
   const detail = lines.map((l) => l.label + ": " + l.words.join(", ")).join("\n");
 
@@ -207,73 +205,55 @@ const TranslatePopup = ({ apiBase, text, anchor, hoverId, onClose }) => {
   // Không cho sự kiện chuột lan ra làm phát / tạm dừng video hay phóng to
   const stop = (e) => e.stopPropagation();
 
+  const langs = res ? (res.ok ? `${res.from} → ${res.to}` : "Lỗi") : "Đang dịch…";
+  const speakLang = isEnglishWord(text) ? "en-US" : (res && res.ok && res.from) || "en";
+
   return (
     <div ref={cardRef} style={{ ...C.card, left: pos.left, top: pos.top }} onClick={stop} onMouseDown={stop} onDoubleClick={stop} onMouseUp={stop}>
-      <div style={C.bar}>
-        <span>{!res ? "Đang dịch…" : res.ok ? `${res.from} → ${res.to}${res.via === "gemini" ? " · Gemini" : res.via === "saved" ? " · đã lưu" : ""}` : "Lỗi"}</span>
-        <span>
+      <div style={C.head}>
+        <span>{langs}</span>
+        <span style={C.headRight}>
           {res && res.ok && (
-            <button type="button" style={{ ...C.btn, color: saved ? "#f9ab00" : "#5f6368" }} onClick={toggleSave}>
-              {saved ? "★ Đã lưu" : "☆ Lưu"}
+            <button type="button" style={{ ...C.save, color: saved ? "#f9ab00" : "#5f6368" }} onClick={toggleSave}>
+              {saved ? "★" : "☆"} Lưu
             </button>
           )}
-          <button type="button" style={C.btn} onClick={onClose} aria-label="Đóng">
+          <button type="button" style={C.close} onClick={onClose} aria-label="Đóng">
             ✕
           </button>
         </span>
       </div>
-      <div style={C.src}>
-        {!isEnglishWord(text) && (
-          <button type="button" style={C.spk} title="Nghe văn bản gốc" onClick={() => speak(src, res && res.ok ? res.from : "en")}>
-            🔊
-          </button>
-        )}
-        <span>{src}</span>
-        <button type="button" style={{ ...C.icon, marginLeft: 6 }} title="Sao chép văn bản gốc" onClick={() => copy(text, "src")}>
-          {copied === "src" ? "✓" : "📋"}
+
+      <div style={C.srcRow}>
+        <span style={C.srcText}>{src}</span>
+        <button type="button" style={C.spk} title="Nghe" onClick={() => speak(text, speakLang)}>
+          🔊
         </button>
       </div>
-      {ipa && (
-        <div style={C.ipa}>
-          {[["uk", "UK", "en-GB"], ["us", "US", "en-US"]].map(([k, label, tl]) =>
-            ipa[k] ? (
-              <span key={k} style={{ marginRight: 14, whiteSpace: "nowrap" }}>
-                <button type="button" style={C.spk} title={`Nghe giọng ${label}`} onClick={() => speak(src, tl)}>
-                  🔊
-                </button>
-                {ipa[k]} - {label}
-              </span>
-            ) : null
-          )}
-        </div>
-      )}
+
+      {ipa && <div style={C.ipa}>{ipa}</div>}
+
       <div style={C.out}>
         {!res && <span style={{ color: "#80868b" }}>…</span>}
         {res && !res.ok && (
           <>
             <span>{res.error || "Không dịch được."}</span>
             <div style={{ marginTop: 6 }}>
-              <button type="button" style={{ ...C.btn, border: "1px solid #dadce0", borderRadius: 6, padding: "4px 10px", fontSize: 13, color: "#202124" }} onClick={() => setRetry((n) => n + 1)}>
+              <button type="button" style={C.retry} onClick={() => setRetry((n) => n + 1)}>
                 Thử lại
               </button>
             </div>
           </>
         )}
-        {res && res.ok && (
-          <>
-            <span>{res.text}</span>
-            <button type="button" style={{ ...C.icon, marginLeft: 6 }} title="Sao chép bản dịch" onClick={() => copy(detail ? res.text + "\n" + detail : res.text, "out")}>
-              {copied === "out" ? "✓" : "📋"}
-            </button>
-          </>
-        )}
+        {res && res.ok && <span>{res.text}</span>}
       </div>
+
       {lines.length > 0 && (
         <div style={C.dict}>
           {lines.map((l, i) => (
-            <div key={i} style={{ margin: "2px 0", fontSize: 13 }}>
-              <span style={{ fontWeight: 600, color: "#5f6368" }}>{l.label}: </span>
-              <span>{l.words.join(", ")}</span>
+            <div key={i}>
+              <span style={C.dictLabel}>{l.label}: </span>
+              <span style={C.dictWords}>{l.words.join(", ")}</span>
             </div>
           ))}
         </div>

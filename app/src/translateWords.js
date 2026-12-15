@@ -1,6 +1,6 @@
 // translateWords.js — trang "Từ đã lưu" + cài đặt dịch, mở ở /translate-words (chuyển từ words.html / options.html của extension)
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { apiBaseOf, apiGet, copyText, createSpeaker, getTarget, getWords, googleDirect, isSingleWordText, setWords, syncNotesNow, syncNow, syncOps, syncSummary, wordId } from "./translateLib";
+import { apiBaseOf, apiGet, copyText, createSpeaker, getTarget, getWords, setWords, syncNotesNow, syncNow, syncOps, syncSummary, wordId } from "./translateLib";
 import Select from "./components/Select";
 
 export const CSS = `
@@ -133,8 +133,7 @@ const Words = () => {
       const id = ++reqRef.current;
       setAutoBusy(true);
       try {
-        const direct = isSingleWordText(t) ? await googleDirect(t, getTarget()) : null;
-        const r = direct || (await apiGet(apiBase, `/translate?target=${encodeURIComponent(getTarget())}&text=${encodeURIComponent(t.slice(0, 5000))}`));
+        const r = await apiGet(apiBase, `/translate?target=${encodeURIComponent(getTarget())}&text=${encodeURIComponent(t.slice(0, 5000))}`);
         if (id !== reqRef.current) return;
         if (r && r.ok) {
           setForm((f) => (f.src.trim() === t ? { ...f, meaning: r.text || "", detail: dictText(r.dict) } : f));
