@@ -1095,11 +1095,11 @@ module.exports = (app) => {
   // Sửa hoặc xoá ghi chú thì xoá toàn bộ file audio của ghi chú đó.
   // Thử lần lượt; model nào lỗi (kể cả hết hạn mức) thì chuyển sang model kế tiếp
   const GEMINI_TTS_MODELS = [
-    "gemini-2.5-flash-preview-tts",
     "gemini-2.5-pro-preview-tts",
+    "gemini-2.5-flash-preview-tts",
     "gemini-3.1-flash-tts-preview",
-    "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
   ];
   const GEMINI_TTS_VOICE = "Kore";
   // Chỉ hai model này mới cần tách hội thoại thành từng lượt nói (mỗi lượt khai báo speaker); các model còn lại nhận nguyên khối văn bản có nhãn "Tên:"
@@ -1544,7 +1544,7 @@ module.exports = (app) => {
     sents.map((t, i) => `${i + 1}. ${t}`).join("\n");
 
   // Đọc thời điểm từng câu từ WAV (base64). Trả về { marks, ends } theo giây, và mili giây gốc.
-  const geminiTimes = async (wavB64, sents) => {
+  const geminiTimes = async (wavB64, sents, mime = "audio/wav") => {
     const cfg = getConfig();
     const r = await withKeys("timing", cfg.geminiKeys, async (key) => {
       const res = await httpFetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.geminiModel)}:generateContent`, {
@@ -1552,7 +1552,7 @@ module.exports = (app) => {
         headers: { "Content-Type": "application/json", "x-goog-api-key": key },
         timeout: 120000,
         body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ inlineData: { mimeType: "audio/wav", data: wavB64 } }, { text: timingPrompt(sents) }] }],
+          contents: [{ role: "user", parts: [{ inlineData: { mimeType: mime, data: wavB64 } }, { text: timingPrompt(sents) }] }],
           generationConfig: { responseMimeType: "application/json" }
         })
       });
@@ -1644,4 +1644,91 @@ module.exports = (app) => {
       fail(e.message || "Lỗi đọc.");
     }
   });
+
+  // ---------- Audio do người dùng tải lên cho từng ghi chú ----------
+  // Đuôi file -> MIME trả về khi phát
+  const UPLOAD_MIME = { mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", aac: "audio/aac", ogg: "audio/ogg", flac: "audio/flac" };
+  // Đuôi file -> MIME gửi cho Gemini khi căn thời gian (Gemini không nhận m4a, dùng aac)
+  const GEMINI_MIME = { mp3: "audio/mp3", wav: "audio/wav", m4a: "audio/aac", aac: "audio/aac", ogg: "audio/ogg", flac: "audio/flac" };
+  const UPLOAD_MAX = 15 * 1024 * 1024;
+  const findUpload = (id) => {
+    if (!id || !fs.existsSync(TTS_DIR)) return null;
+    const f = fs.readdirSync(TTS_DIR).find((n) => n.startsWith(`${id}-upload.`));
+    if (!f) return null;
+    return { file: path.join(TTS_DIR, f), ext: f.split(".").pop().toLowerCase() };
+  };
+  const dropUploadFiles = (id) => {
+    if (!fs.existsSync(TTS_DIR)) return;
+    for (const f of fs.readdirSync(TTS_DIR)) {
+      if (f.startsWith(`${id}-upload.`) || f.startsWith(`${id}-timing-up-`)) fs.unlinkSync(path.join(TTS_DIR, f));
+    }
+  };
+
+  // Tải audio lên (base64). Ghi đè audio cũ và xóa mốc căn cũ của ghi chú đó.
+  app.post("/notes-audio", guard, bigJson, (req, res) => {
+    const fail = (error) => res.json({ ok: false, error });
+    try {
+      const id = safeNoteId(req.body && req.body.id);
+      const ext = String((req.body && req.body.ext) || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const data = String((req.body && req.body.data) || "");
+      if (!id) return fail("Thiếu mã ghi chú.");
+      if (!UPLOAD_MIME[ext]) return fail("Định dạng không hỗ trợ (mp3, wav, m4a, aac, ogg, flac).");
+      const buf = Buffer.from(data, "base64");
+      if (!buf.length) return fail("File rỗng.");
+      if (buf.length > UPLOAD_MAX) return fail("File quá lớn (tối đa 15MB).");
+      if (!fs.existsSync(TTS_DIR)) fs.mkdirSync(TTS_DIR, { recursive: true });
+      dropUploadFiles(id);
+      fs.writeFileSync(path.join(TTS_DIR, `${id}-upload.${ext}`), buf);
+      res.json({ ok: true, bytes: buf.length, ext });
+    } catch (e) {
+      fail(e.message || "Lỗi lưu audio.");
+    }
+  });
+
+  // Phát audio đã up
+  app.get("/notes-audio", (req, res) => {
+    const up = findUpload(safeNoteId(req.query.id));
+    if (!up) return res.status(404).json({ ok: false, error: "Chưa có audio." });
+    res.set("Content-Type", UPLOAD_MIME[up.ext] || "application/octet-stream").send(fs.readFileSync(up.file));
+  });
+
+  // Có audio up hay chưa
+  app.get("/notes-audio-info", (req, res) => {
+    const up = findUpload(safeNoteId(req.query.id));
+    res.json({ ok: true, has: !!up, ext: up ? up.ext : null });
+  });
+
+  // Bỏ audio up, đọc lại bằng Gemini TTS
+  app.post("/notes-audio-remove", guard, json, (req, res) => {
+    const id = safeNoteId(req.body && req.body.id);
+    if (!id) return res.json({ ok: false, error: "Thiếu mã ghi chú." });
+    dropUploadFiles(id);
+    res.json({ ok: true });
+  });
+
+  // Gọi Gemini lấy thời điểm từng câu trong audio đã up. Cache theo nội dung câu.
+  app.post("/notes-upload-timing", guard, json, async (req, res) => {
+    const fail = (error) => res.json({ ok: false, error });
+    try {
+      const id = safeNoteId(req.body && req.body.id);
+      const sents = Array.isArray(req.body && req.body.sentences) ? req.body.sentences.map((x) => String(x).slice(0, 2000)) : [];
+      const up = findUpload(id);
+      if (!up) return fail("Chưa có audio tải lên.");
+      if (!sents.length) return fail("Không có câu để căn thời gian.");
+      const mime = GEMINI_MIME[up.ext];
+      if (!mime) return fail("Định dạng này không căn được thời gian.");
+      if (!fs.existsSync(TTS_DIR)) fs.mkdirSync(TTS_DIR, { recursive: true });
+      const hash = crypto.createHash("sha1").update(sents.join("\n")).digest("hex").slice(0, 10);
+      const file = path.join(TTS_DIR, `${id}-timing-up-${hash}-v1.json`);
+      if (fs.existsSync(file)) return res.json({ ok: true, cached: true, ...JSON.parse(fs.readFileSync(file, "utf8")) });
+      const t = await geminiTimes(fs.readFileSync(up.file).toString("base64"), sents, mime);
+      const out = { marks: t.marks, ends: t.ends, geminiMs: t.ms };
+      fs.writeFileSync(file, JSON.stringify(out));
+      res.json({ ok: true, cached: false, ...out });
+    } catch (e) {
+      console.warn(`[upload-timing] ${e.message}`);
+      fail(e.message || "Lỗi căn thời gian.");
+    }
+  });
+
 };

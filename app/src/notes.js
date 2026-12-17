@@ -235,6 +235,22 @@ const saveEnds = (o) => localStorage.setItem(END_KEY, JSON.stringify(o));
 // Áp các mốc đã chỉnh tay (đầu / cuối câu) lên mảng mốc tự động marks, ends. Chỉ dùng mục còn khớp nội dung câu.
 // Mốc chỉnh gắn với trình độ (A1..C2) vì tốc độ đọc khác nhau thì thời lượng và quãng lặng khác nhau.
 const epKey = (noteId, lv) => noteId + "|" + lv;
+// Giải mã audio đã up để tìm khoảng lặng (dự phòng khi Gemini không căn được)
+const decodeForPauses = async (bytes) => {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  const ctx = new Ctx();
+  try {
+    const buf = await ctx.decodeAudioData(bytes.slice(0));
+    const ch = buf.getChannelData(0);
+    return { pauses: findPauses(ch, buf.sampleRate, 0), duration: buf.duration };
+  } catch {
+    return null;
+  } finally {
+    ctx.close();
+  }
+};
+
 const applySentenceOverrides = (noteId, lv, sentences, marks, ends, D) => {
   const saved = loadEnds()[epKey(noteId, lv)] || {};
   sentences.forEach((x, n) => {
@@ -468,9 +484,13 @@ const Notes = () => {
   const [modal, setModal] = useState(null); // null | { id?, title, content, err } — hộp thoại (chế độ danh sách)
   const [inline, setInline] = useState(null); // null | { id, title, content, err } — sửa trực tiếp (chế độ liền nhau)
   const [sync, setSync] = useState({ busy: false, text: "", err: false });
+  const [uploads, setUploads] = useState({}); // id ghi chú -> đã có audio tải lên
   const [trWord, setTrWord] = useState(null); // { text, anchor, id, hoverId } từ / đoạn đang dịch
 
   const current = notes.find((n) => n.id === selId) || notes[0] || null;
+  useEffect(() => {
+    if (current) hasUpload(current.id);
+  }, [current && current.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // Danh sách hiển thị theo nhóm: các khối liền nhau, flat là thứ tự hiển thị (dùng cho kéo thả)
   const blocks = groupBlocks(notes);
   const flat = blocks.flatMap((b) => b.items);
@@ -715,8 +735,124 @@ const Notes = () => {
     }
   };
 
-  // Đọc một dãy đoạn văn bản thành một file có thanh tua
+  // Ghi chú có audio tải lên hay không (cập nhật trạng thái nút)
+  const hasUpload = async (noteId) => {
+    try {
+      const r = await fetch(apiBase + "/notes-audio-info?id=" + encodeURIComponent(noteId));
+      const j = await r.json();
+      const has = !!(j && j.ok && j.has);
+      setUploads((u) => (u[noteId] === has ? u : { ...u, [noteId]: has }));
+      return has;
+    } catch {
+      return false;
+    }
+  };
+
+  // Phát audio đã tải lên thay cho Gemini TTS. Mốc: Gemini căn theo chính audio (cache theo nội dung câu);
+  // nếu không căn được thì tính theo khoảng lặng của audio.
+  const playUploaded = async (noteId, sentences, loopAt) => {
+    stopSpeak();
+    const mine = ttsRef.current.id;
+    setTts({ noteId, busy: true });
+    const lv = levelRef.current;
+    try {
+      const res = await fetch(apiBase + "/notes-audio?id=" + encodeURIComponent(noteId));
+      if (!res.ok) throw new Error("Chưa có audio tải lên.");
+      const bytes = await res.arrayBuffer();
+      if (mine !== ttsRef.current.id) return;
+      const url = URL.createObjectURL(new Blob([bytes]));
+      const audio = new Audio(url);
+      audio.playbackRate = Number(rateRef.current) || 1;
+      ttsRef.current.audio = audio;
+      ttsRef.current.url = url;
+      ttsRef.current.level = lv;
+      await new Promise((ok, bad) => {
+        audio.onloadedmetadata = () => ok();
+        audio.onerror = () => bad(new Error("Không mở được file audio."));
+      });
+      if (mine !== ttsRef.current.id) return;
+      const duration = isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+      const texts = sentences.map((x) => x.text);
+      let mk = null;
+      try {
+        const j = await apiPost(apiBase, "/notes-upload-timing", { id: noteId, sentences: texts });
+        if (j && j.ok && Array.isArray(j.marks) && j.marks.length === texts.length) mk = { marks: j.marks, ends: j.ends };
+      } catch {
+        mk = null;
+      }
+      if (mine !== ttsRef.current.id) return;
+      if (!mk) {
+        const dec = await decodeForPauses(bytes);
+        if (dec) mk = computeMarks(sentences, dec.pauses, dec.duration);
+      }
+      console.log("[timing]", JSON.stringify({ src: mk ? "upload" : "none" }));
+      if (mk) {
+        ttsRef.current.autoMarks = mk.marks.slice();
+        ttsRef.current.autoEnds = mk.ends.slice();
+        applySentenceOverrides(noteId, lv, sentences, mk.marks, mk.ends, duration);
+      }
+      ttsRef.current.marks = mk ? mk.marks : null;
+      ttsRef.current.ends = mk ? mk.ends : null;
+      audio.ontimeupdate = () => setPlayer((p) => p && { ...p, cur: audio.currentTime });
+      audio.onplay = () => setPlayer((p) => p && { ...p, playing: true });
+      audio.onpause = () => setPlayer((p) => p && { ...p, playing: false });
+      audio.onended = () => setPlayer((p) => p && { ...p, playing: false, cur: 0 });
+      setTts(null);
+      setPlayer({ noteId, duration, cur: 0, playing: false });
+      if (loopAt && ttsRef.current.marks && loopAt.from < ttsRef.current.marks.length) {
+        startLoop(loopAt.from, loopAt.to, !!loopAt.once);
+      } else await audio.play();
+    } catch (e) {
+      if (mine === ttsRef.current.id) {
+        stopSpeak();
+        setSync({ busy: false, text: e.message || "Không đọc được.", err: true });
+      }
+    }
+  };
+
+  // Tải file audio của ghi chú lên máy chủ, rồi gọi Gemini lấy thời điểm từng câu
+  const uploadAudio = async (note, file) => {
+    if (!file) return;
+    if (file.size > 15 * 1024 * 1024) {
+      setSync({ busy: false, text: "File quá lớn (tối đa 15MB).", err: true });
+      return;
+    }
+    setSync({ busy: true, text: "Đang tải audio lên…", err: false });
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      const ext = (file.name.split(".").pop() || "").toLowerCase();
+      const up = await apiPost(apiBase, "/notes-audio", { id: note.id, ext, data: btoa(bin) });
+      if (!up || !up.ok) throw new Error((up && up.error) || "Không tải được audio lên.");
+      setUploads((u) => ({ ...u, [note.id]: true }));
+      stopSpeak(); // audio đang phát không còn khớp với nội dung mới
+      setSync({ busy: true, text: "Đang lấy mốc thời gian cho từng câu…", err: false });
+      const flatS = flatSentences(note.content, detectSpeakers(note.content));
+      const tm = await apiPost(apiBase, "/notes-upload-timing", { id: note.id, sentences: flatS.map((x) => x.text) });
+      const ok = !!(tm && tm.ok);
+      setSync({
+        busy: false,
+        text: ok ? "Đã tải audio và lấy mốc thời gian." : "Đã tải audio. Chưa lấy được mốc, sẽ tính theo khoảng lặng khi phát.",
+        err: !ok,
+      });
+    } catch (e) {
+      setSync({ busy: false, text: e.message || "Lỗi tải audio.", err: true });
+    }
+  };
+
+  const removeUpload = async (note) => {
+    const r = await apiPost(apiBase, "/notes-audio-remove", { id: note.id });
+    if (r && r.ok) {
+      setUploads((u) => ({ ...u, [note.id]: false }));
+      stopSpeak();
+      setSync({ busy: false, text: "Đã bỏ audio. Đọc sẽ dùng Gemini.", err: false });
+    }
+  };
+
+  // Đọc một dãy đoạn văn bản thành một file có thanh tua; nếu ghi chú đã up audio thì phát audio đó
   const speakTexts = async (noteId, texts, speakers, sentences, loopAt) => {
+    if (sentences && (await hasUpload(noteId))) return playUploaded(noteId, sentences, loopAt);
     stopSpeak();
     const mine = ttsRef.current.id;
     if (!texts.length) return;
@@ -1042,6 +1178,24 @@ const Notes = () => {
       <button type="button" className="btn sm" onClick={() => setEditNote(note.id)} title="Chỉnh thời gian từng câu">
         Chỉnh câu
       </button>
+      <label className="btn sm" title="Tải file audio của ghi chú; khi đọc sẽ dùng file này thay cho Gemini">
+        Up audio
+        <input
+          type="file"
+          accept="audio/*"
+          hidden
+          onChange={(e) => {
+            const f = e.target.files && e.target.files[0];
+            e.target.value = "";
+            if (f) uploadAudio(note, f);
+          }}
+        />
+      </label>
+      {uploads[note.id] && (
+        <button type="button" className="btn sm" onClick={() => removeUpload(note)} title="Bỏ audio tải lên, đọc lại bằng Gemini">
+          Bỏ audio
+        </button>
+      )}
       </>
     );
   };
