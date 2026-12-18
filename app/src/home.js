@@ -974,6 +974,10 @@ const Home = (props) => {
   };
   useEffect(() => {
     const onDown = (e) => {
+      // TV: màng che (.v-overlayVideo, z-index tối đa) luôn là target của mọi cú bấm OK, nên "bấm ra ngoài" luôn đúng
+      // và sẽ đóng popup NGAY TRƯỚC khi onClick của #sample_video kịp chọn mục (.s-active / .a-active...).
+      // Popup trên TV chỉ đóng bằng nút back / điều hướng remote (closePopupIfOpen), không đóng theo pointerdown.
+      if (!isMouse) return;
       const t = e.target;
       if (t && t.closest && t.closest(".v-subtitlesList, .v-controlBar")) return;
       closeBoxesRef.current();
